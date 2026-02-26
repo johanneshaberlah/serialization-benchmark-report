@@ -1,0 +1,491 @@
+<?xml version="1.0" standalone="no"?><!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd"><svg version="1.1" width="1200" height="342" onload="init(evt)" viewBox="0 0 1200 342" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:fg="http://github.com/jonhoo/inferno"><!--Flame graph stack visualization. See https://github.com/brendangregg/FlameGraph for latest version, and http://www.brendangregg.com/flamegraphs.html for examples.--><!--NOTES: --><defs><linearGradient id="background" y1="0" y2="1" x1="0" x2="0"><stop stop-color="#eeeeee" offset="5%"/><stop stop-color="#eeeeb0" offset="95%"/></linearGradient></defs><style type="text/css">
+text { font-family:monospace; font-size:12px }
+#title { text-anchor:middle; font-size:17px; }
+#matched { text-anchor:end; }
+#search { text-anchor:end; opacity:0.1; cursor:pointer; }
+#search:hover, #search.show { opacity:1; }
+#subtitle { text-anchor:middle; font-color:rgb(160,160,160); }
+#unzoom { cursor:pointer; }
+#frames > *:hover { stroke:black; stroke-width:0.5; cursor:pointer; }
+.hide { display:none; }
+.parent { opacity:0.5; }
+</style><script type="text/ecmascript"><![CDATA[
+        var nametype = 'Function:';
+        var fontsize = 12;
+        var fontwidth = 0.59;
+        var xpad = 10;
+        var inverted = false;
+        var searchcolor = 'rgb(230,0,230)';
+        var fluiddrawing = true;
+        var truncate_text_right = false;
+    ]]><![CDATA["use strict";
+var details, searchbtn, unzoombtn, matchedtxt, svg, searching, frames, known_font_width;
+function init(evt) {
+    details = document.getElementById("details").firstChild;
+    searchbtn = document.getElementById("search");
+    unzoombtn = document.getElementById("unzoom");
+    matchedtxt = document.getElementById("matched");
+    svg = document.getElementsByTagName("svg")[0];
+    frames = document.getElementById("frames");
+    known_font_width = get_monospace_width(frames);
+    total_samples = parseInt(frames.attributes.total_samples.value);
+    searching = 0;
+
+    // Use GET parameters to restore a flamegraph's state.
+    var restore_state = function() {
+        var params = get_params();
+        if (params.x && params.y)
+            zoom(find_group(document.querySelector('[*|x="' + params.x + '"][y="' + params.y + '"]')));
+        if (params.s)
+            search(params.s);
+    };
+
+    if (fluiddrawing) {
+        // Make width dynamic so the SVG fits its parent's width.
+        svg.removeAttribute("width");
+        // Edge requires us to have a viewBox that gets updated with size changes.
+        var isEdge = /Edge\/\d./i.test(navigator.userAgent);
+        if (!isEdge) {
+            svg.removeAttribute("viewBox");
+        }
+        var update_for_width_change = function() {
+            if (isEdge) {
+                svg.attributes.viewBox.value = "0 0 " + svg.width.baseVal.value + " " + svg.height.baseVal.value;
+            }
+
+            // Keep consistent padding on left and right of frames container.
+            frames.attributes.width.value = svg.width.baseVal.value - xpad * 2;
+
+            // Text truncation needs to be adjusted for the current width.
+            update_text_for_elements(frames.children);
+
+            // Keep search elements at a fixed distance from right edge.
+            var svgWidth = svg.width.baseVal.value;
+            searchbtn.attributes.x.value = svgWidth - xpad;
+            matchedtxt.attributes.x.value = svgWidth - xpad;
+        };
+        window.addEventListener('resize', function() {
+            update_for_width_change();
+        });
+        // This needs to be done asynchronously for Safari to work.
+        setTimeout(function() {
+            unzoom();
+            update_for_width_change();
+            restore_state();
+        }, 0);
+    } else {
+        restore_state();
+    }
+}
+// event listeners
+window.addEventListener("click", function(e) {
+    var target = find_group(e.target);
+    if (target) {
+        if (target.nodeName == "a") {
+            if (e.ctrlKey === false) return;
+            e.preventDefault();
+        }
+        if (target.classList.contains("parent")) unzoom();
+        zoom(target);
+
+        // set parameters for zoom state
+        var el = target.querySelector("rect");
+        if (el && el.attributes && el.attributes.y && el.attributes["fg:x"]) {
+            var params = get_params()
+            params.x = el.attributes["fg:x"].value;
+            params.y = el.attributes.y.value;
+            history.replaceState(null, null, parse_params(params));
+        }
+    }
+    else if (e.target.id == "unzoom") {
+        unzoom();
+
+        // remove zoom state
+        var params = get_params();
+        if (params.x) delete params.x;
+        if (params.y) delete params.y;
+        history.replaceState(null, null, parse_params(params));
+    }
+    else if (e.target.id == "search") search_prompt();
+}, false)
+// mouse-over for info
+// show
+window.addEventListener("mouseover", function(e) {
+    var target = find_group(e.target);
+    if (target) details.nodeValue = nametype + " " + g_to_text(target);
+}, false)
+// clear
+window.addEventListener("mouseout", function(e) {
+    var target = find_group(e.target);
+    if (target) details.nodeValue = ' ';
+}, false)
+// ctrl-F for search
+window.addEventListener("keydown",function (e) {
+    if (e.keyCode === 114 || (e.ctrlKey && e.keyCode === 70)) {
+        e.preventDefault();
+        search_prompt();
+    }
+}, false)
+// functions
+function get_params() {
+    var params = {};
+    var paramsarr = window.location.search.substr(1).split('&');
+    for (var i = 0; i < paramsarr.length; ++i) {
+        var tmp = paramsarr[i].split("=");
+        if (!tmp[0] || !tmp[1]) continue;
+        params[tmp[0]]  = decodeURIComponent(tmp[1]);
+    }
+    return params;
+}
+function parse_params(params) {
+    var uri = "?";
+    for (var key in params) {
+        uri += key + '=' + encodeURIComponent(params[key]) + '&';
+    }
+    if (uri.slice(-1) == "&")
+        uri = uri.substring(0, uri.length - 1);
+    if (uri == '?')
+        uri = window.location.href.split('?')[0];
+    return uri;
+}
+function find_child(node, selector) {
+    var children = node.querySelectorAll(selector);
+    if (children.length) return children[0];
+    return;
+}
+function find_group(node) {
+    var parent = node.parentElement;
+    if (!parent) return;
+    if (parent.id == "frames") return node;
+    return find_group(parent);
+}
+function orig_save(e, attr, val) {
+    if (e.attributes["fg:orig_" + attr] != undefined) return;
+    if (e.attributes[attr] == undefined) return;
+    if (val == undefined) val = e.attributes[attr].value;
+    e.setAttribute("fg:orig_" + attr, val);
+}
+function orig_load(e, attr) {
+    if (e.attributes["fg:orig_"+attr] == undefined) return;
+    e.attributes[attr].value = e.attributes["fg:orig_" + attr].value;
+    e.removeAttribute("fg:orig_" + attr);
+}
+function g_to_text(e) {
+    var text = find_child(e, "title").firstChild.nodeValue;
+    return (text)
+}
+function g_to_func(e) {
+    var func = g_to_text(e);
+    // if there's any manipulation we want to do to the function
+    // name before it's searched, do it here before returning.
+    return (func);
+}
+function get_monospace_width(frames) {
+    // Given the id="frames" element, return the width of text characters if
+    // this is a monospace font, otherwise return 0.
+    text = find_child(frames.children[0], "text");
+    originalContent = text.textContent;
+    text.textContent = "!";
+    bangWidth = text.getComputedTextLength();
+    text.textContent = "W";
+    wWidth = text.getComputedTextLength();
+    text.textContent = originalContent;
+    if (bangWidth === wWidth) {
+        return bangWidth;
+    } else {
+        return 0;
+    }
+}
+function update_text_for_elements(elements) {
+    // In order to render quickly in the browser, you want to do one pass of
+    // reading attributes, and one pass of mutating attributes. See
+    // https://web.dev/avoid-large-complex-layouts-and-layout-thrashing/ for details.
+
+    // Fall back to inefficient calculation, if we're variable-width font.
+    // TODO This should be optimized somehow too.
+    if (known_font_width === 0) {
+        for (var i = 0; i < elements.length; i++) {
+            update_text(elements[i]);
+        }
+        return;
+    }
+
+    var textElemNewAttributes = [];
+    for (var i = 0; i < elements.length; i++) {
+        var e = elements[i];
+        var r = find_child(e, "rect");
+        var t = find_child(e, "text");
+        var w = parseFloat(r.attributes.width.value) * frames.attributes.width.value / 100 - 3;
+        var txt = find_child(e, "title").textContent.replace(/\([^(]*\)$/,"");
+        var newX = format_percent((parseFloat(r.attributes.x.value) + (100 * 3 / frames.attributes.width.value)));
+
+        // Smaller than this size won't fit anything
+        if (w < 2 * known_font_width) {
+            textElemNewAttributes.push([newX, ""]);
+            continue;
+        }
+
+        // Fit in full text width
+        if (txt.length * known_font_width < w) {
+            textElemNewAttributes.push([newX, txt]);
+            continue;
+        }
+
+        var substringLength = Math.floor(w / known_font_width) - 2;
+        if (truncate_text_right) {
+            // Truncate the right side of the text.
+            textElemNewAttributes.push([newX, txt.substring(0, substringLength) + ".."]);
+            continue;
+        } else {
+            // Truncate the left side of the text.
+            textElemNewAttributes.push([newX, ".." + txt.substring(txt.length - substringLength, txt.length)]);
+            continue;
+        }
+    }
+
+    console.assert(textElemNewAttributes.length === elements.length, "Resize failed, please file a bug at https://github.com/jonhoo/inferno/");
+
+    // Now that we know new textContent, set it all in one go so we don't refresh a bazillion times.
+    for (var i = 0; i < elements.length; i++) {
+        var e = elements[i];
+        var values = textElemNewAttributes[i];
+        var t = find_child(e, "text");
+        t.attributes.x.value = values[0];
+        t.textContent = values[1];
+    }
+}
+
+function update_text(e) {
+    var r = find_child(e, "rect");
+    var t = find_child(e, "text");
+    var w = parseFloat(r.attributes.width.value) * frames.attributes.width.value / 100 - 3;
+    var txt = find_child(e, "title").textContent.replace(/\([^(]*\)$/,"");
+    t.attributes.x.value = format_percent((parseFloat(r.attributes.x.value) + (100 * 3 / frames.attributes.width.value)));
+
+    // Smaller than this size won't fit anything
+    if (w < 2 * fontsize * fontwidth) {
+        t.textContent = "";
+        return;
+    }
+    t.textContent = txt;
+    // Fit in full text width
+    if (t.getComputedTextLength() < w)
+        return;
+    if (truncate_text_right) {
+        // Truncate the right side of the text.
+        for (var x = txt.length - 2; x > 0; x--) {
+            if (t.getSubStringLength(0, x + 2) <= w) {
+                t.textContent = txt.substring(0, x) + "..";
+                return;
+            }
+        }
+    } else {
+        // Truncate the left side of the text.
+        for (var x = 2; x < txt.length; x++) {
+            if (t.getSubStringLength(x - 2, txt.length) <= w) {
+                t.textContent = ".." + txt.substring(x, txt.length);
+                return;
+            }
+        }
+    }
+    t.textContent = "";
+}
+// zoom
+function zoom_reset(e) {
+    if (e.tagName == "rect") {
+        e.attributes.x.value = format_percent(100 * parseInt(e.attributes["fg:x"].value) / total_samples);
+        e.attributes.width.value = format_percent(100 * parseInt(e.attributes["fg:w"].value) / total_samples);
+    }
+    if (e.childNodes == undefined) return;
+    for(var i = 0, c = e.childNodes; i < c.length; i++) {
+        zoom_reset(c[i]);
+    }
+}
+function zoom_child(e, x, zoomed_width_samples) {
+    if (e.tagName == "text") {
+        var parent_x = parseFloat(find_child(e.parentNode, "rect[x]").attributes.x.value);
+        e.attributes.x.value = format_percent(parent_x + (100 * 3 / frames.attributes.width.value));
+    } else if (e.tagName == "rect") {
+        e.attributes.x.value = format_percent(100 * (parseInt(e.attributes["fg:x"].value) - x) / zoomed_width_samples);
+        e.attributes.width.value = format_percent(100 * parseInt(e.attributes["fg:w"].value) / zoomed_width_samples);
+    }
+    if (e.childNodes == undefined) return;
+    for(var i = 0, c = e.childNodes; i < c.length; i++) {
+        zoom_child(c[i], x, zoomed_width_samples);
+    }
+}
+function zoom_parent(e) {
+    if (e.attributes) {
+        if (e.attributes.x != undefined) {
+            e.attributes.x.value = "0.0%";
+        }
+        if (e.attributes.width != undefined) {
+            e.attributes.width.value = "100.0%";
+        }
+    }
+    if (e.childNodes == undefined) return;
+    for(var i = 0, c = e.childNodes; i < c.length; i++) {
+        zoom_parent(c[i]);
+    }
+}
+function zoom(node) {
+    var attr = find_child(node, "rect").attributes;
+    var width = parseInt(attr["fg:w"].value);
+    var xmin = parseInt(attr["fg:x"].value);
+    var xmax = xmin + width;
+    var ymin = parseFloat(attr.y.value);
+    unzoombtn.classList.remove("hide");
+    var el = frames.children;
+    var to_update_text = [];
+    for (var i = 0; i < el.length; i++) {
+        var e = el[i];
+        var a = find_child(e, "rect").attributes;
+        var ex = parseInt(a["fg:x"].value);
+        var ew = parseInt(a["fg:w"].value);
+        // Is it an ancestor
+        if (!inverted) {
+            var upstack = parseFloat(a.y.value) > ymin;
+        } else {
+            var upstack = parseFloat(a.y.value) < ymin;
+        }
+        if (upstack) {
+            // Direct ancestor
+            if (ex <= xmin && (ex+ew) >= xmax) {
+                e.classList.add("parent");
+                zoom_parent(e);
+                to_update_text.push(e);
+            }
+            // not in current path
+            else
+                e.classList.add("hide");
+        }
+        // Children maybe
+        else {
+            // no common path
+            if (ex < xmin || ex >= xmax) {
+                e.classList.add("hide");
+            }
+            else {
+                zoom_child(e, xmin, width);
+                to_update_text.push(e);
+            }
+        }
+    }
+    update_text_for_elements(to_update_text);
+}
+function unzoom() {
+    unzoombtn.classList.add("hide");
+    var el = frames.children;
+    for(var i = 0; i < el.length; i++) {
+        el[i].classList.remove("parent");
+        el[i].classList.remove("hide");
+        zoom_reset(el[i]);
+    }
+    update_text_for_elements(el);
+}
+// search
+function reset_search() {
+    var el = document.querySelectorAll("#frames rect");
+    for (var i = 0; i < el.length; i++) {
+        orig_load(el[i], "fill")
+    }
+    var params = get_params();
+    delete params.s;
+    history.replaceState(null, null, parse_params(params));
+}
+function search_prompt() {
+    if (!searching) {
+        var term = prompt("Enter a search term (regexp " +
+            "allowed, eg: ^ext4_)", "");
+        if (term != null) {
+            search(term)
+        }
+    } else {
+        reset_search();
+        searching = 0;
+        searchbtn.classList.remove("show");
+        searchbtn.firstChild.nodeValue = "Search"
+        matchedtxt.classList.add("hide");
+        matchedtxt.firstChild.nodeValue = ""
+    }
+}
+function search(term) {
+    var re = new RegExp(term);
+    var el = frames.children;
+    var matches = new Object();
+    var maxwidth = 0;
+    for (var i = 0; i < el.length; i++) {
+        var e = el[i];
+        // Skip over frames which are either not visible, or below the zoomed-to frame
+        if (e.classList.contains("hide") || e.classList.contains("parent")) {
+            continue;
+        }
+        var func = g_to_func(e);
+        var rect = find_child(e, "rect");
+        if (func == null || rect == null)
+            continue;
+        // Save max width. Only works as we have a root frame
+        var w = parseInt(rect.attributes["fg:w"].value);
+        if (w > maxwidth)
+            maxwidth = w;
+        if (func.match(re)) {
+            // highlight
+            var x = parseInt(rect.attributes["fg:x"].value);
+            orig_save(rect, "fill");
+            rect.attributes.fill.value = searchcolor;
+            // remember matches
+            if (matches[x] == undefined) {
+                matches[x] = w;
+            } else {
+                if (w > matches[x]) {
+                    // overwrite with parent
+                    matches[x] = w;
+                }
+            }
+            searching = 1;
+        }
+    }
+    if (!searching)
+        return;
+    var params = get_params();
+    params.s = term;
+    history.replaceState(null, null, parse_params(params));
+
+    searchbtn.classList.add("show");
+    searchbtn.firstChild.nodeValue = "Reset Search";
+    // calculate percent matched, excluding vertical overlap
+    var count = 0;
+    var lastx = -1;
+    var lastw = 0;
+    var keys = Array();
+    for (k in matches) {
+        if (matches.hasOwnProperty(k))
+            keys.push(k);
+    }
+    // sort the matched frames by their x location
+    // ascending, then width descending
+    keys.sort(function(a, b){
+        return a - b;
+    });
+    // Step through frames saving only the biggest bottom-up frames
+    // thanks to the sort order. This relies on the tree property
+    // where children are always smaller than their parents.
+    for (var k in keys) {
+        var x = parseInt(keys[k]);
+        var w = matches[keys[k]];
+        if (x >= lastx + lastw) {
+            count += w;
+            lastx = x;
+            lastw = w;
+        }
+    }
+    // display matched percent
+    matchedtxt.classList.remove("hide");
+    var pct = 100 * count / maxwidth;
+    if (pct != 100) pct = pct.toFixed(1);
+    matchedtxt.firstChild.nodeValue = "Matched: " + pct + "%";
+}
+function format_percent(n) {
+    return n.toFixed(4) + "%";
+}
+]]></script><rect x="0" y="0" width="100%" height="342" fill="url(#background)"/><text id="title" fill="rgb(0,0,0)" x="50.0000%" y="24.00">Flame Graph</text><text id="details" fill="rgb(0,0,0)" x="10" y="325.00"> </text><text id="unzoom" class="hide" fill="rgb(0,0,0)" x="10" y="24.00">Reset Zoom</text><text id="search" fill="rgb(0,0,0)" x="1190" y="24.00">Search</text><text id="matched" fill="rgb(0,0,0)" x="1190" y="325.00"> </text><svg id="frames" x="10" width="1180" total_samples="2858"><g><title>dyld4::prepare(dyld4::APIs&amp;, mach_o::Header const*) (1 samples, 0.03%)</title><rect x="0.0000%" y="261" width="0.0350%" height="15" fill="rgb(227,0,7)" fg:x="0" fg:w="1"/><text x="0.2500%" y="271.50"></text></g><g><title>dyld4::JustInTimeLoader::applyFixups(Diagnostics&amp;, dyld4::RuntimeState&amp;, dyld4::DyldCacheDataConstLazyScopedWriter&amp;, bool, lsl::Vector&lt;std::__1::pair&lt;dyld4::Loader const*, char const*&gt;&gt;*) const (1 samples, 0.03%)</title><rect x="0.0000%" y="245" width="0.0350%" height="15" fill="rgb(217,0,24)" fg:x="0" fg:w="1"/><text x="0.2500%" y="255.50"></text></g><g><title>dyld4::Loader::forEachBindTarget(Diagnostics&amp;, dyld4::RuntimeState&amp;, void (unsigned int, unsigned int, dyld4::Loader::ResolvedSymbol const&amp;) block_pointer, bool, void (dyld4::Loader::ResolvedSymbol const&amp;, bool&amp;) block_pointer, void (dyld4::Loader::ResolvedSymbol const&amp;, bool&amp;) block_pointer) const (1 samples, 0.03%)</title><rect x="0.0000%" y="229" width="0.0350%" height="15" fill="rgb(221,193,54)" fg:x="0" fg:w="1"/><text x="0.2500%" y="239.50"></text></g><g><title>dyld3::MachOAnalyzer::withVMLayout(Diagnostics&amp;, void (mach_o::Layout const&amp;) block_pointer) const (1 samples, 0.03%)</title><rect x="0.0000%" y="213" width="0.0350%" height="15" fill="rgb(248,212,6)" fg:x="0" fg:w="1"/><text x="0.2500%" y="223.50"></text></g><g><title>invocation function for block in dyld4::Loader::forEachBindTarget(Diagnostics&amp;, dyld4::RuntimeState&amp;, void (unsigned int, unsigned int, dyld4::Loader::ResolvedSymbol const&amp;) block_pointer, bool, void (dyld4::Loader::ResolvedSymbol const&amp;, bool&amp;) block_pointer, void (dyld4::Loader::ResolvedSymbol const&amp;, bool&amp;) block_pointer) const (1 samples, 0.03%)</title><rect x="0.0000%" y="197" width="0.0350%" height="15" fill="rgb(208,68,35)" fg:x="0" fg:w="1"/><text x="0.2500%" y="207.50"></text></g><g><title>mach_o::Fixups::forEachBindTarget_Opcodes(Diagnostics&amp;, bool, void (mach_o::Fixups::BindTargetInfo const&amp;, bool&amp;) block_pointer, void (mach_o::Fixups::BindTargetInfo const&amp;, bool&amp;) block_pointer) const (1 samples, 0.03%)</title><rect x="0.0000%" y="181" width="0.0350%" height="15" fill="rgb(232,128,0)" fg:x="0" fg:w="1"/><text x="0.2500%" y="191.50"></text></g><g><title>mach_o::Fixups::forEachBindUnified_Opcodes(Diagnostics&amp;, bool, void (unsigned long long, unsigned int, mach_o::Fixups::BindTargetInfo const&amp;, bool&amp;) block_pointer, void (unsigned long long, unsigned int, mach_o::Fixups::BindTargetInfo const&amp;, bool&amp;) block_pointer) const (1 samples, 0.03%)</title><rect x="0.0000%" y="165" width="0.0350%" height="15" fill="rgb(207,160,47)" fg:x="0" fg:w="1"/><text x="0.2500%" y="175.50"></text></g><g><title>mach_o::Fixups::forEachBind_OpcodesLazy(Diagnostics&amp;, void (char const*, bool, bool, unsigned int, int, unsigned int, unsigned int, unsigned long long, unsigned char, char const*, bool, bool, unsigned long long, bool, bool&amp;) block_pointer) const (1 samples, 0.03%)</title><rect x="0.0000%" y="149" width="0.0350%" height="15" fill="rgb(228,23,34)" fg:x="0" fg:w="1"/><text x="0.2500%" y="159.50"></text></g><g><title>invocation function for block in mach_o::Fixups::forEachBindTarget_Opcodes(Diagnostics&amp;, bool, void (mach_o::Fixups::BindTargetInfo const&amp;, bool&amp;) block_pointer, void (mach_o::Fixups::BindTargetInfo const&amp;, bool&amp;) block_pointer) const (1 samples, 0.03%)</title><rect x="0.0000%" y="133" width="0.0350%" height="15" fill="rgb(218,30,26)" fg:x="0" fg:w="1"/><text x="0.2500%" y="143.50"></text></g><g><title>invocation function for block in dyld4::Loader::forEachBindTarget(Diagnostics&amp;, dyld4::RuntimeState&amp;, void (unsigned int, unsigned int, dyld4::Loader::ResolvedSymbol const&amp;) block_pointer, bool, void (dyld4::Loader::ResolvedSymbol const&amp;, bool&amp;) block_pointer, void (dyld4::Loader::ResolvedSymbol const&amp;, bool&amp;) block_pointer) const (1 samples, 0.03%)</title><rect x="0.0000%" y="117" width="0.0350%" height="15" fill="rgb(220,122,19)" fg:x="0" fg:w="1"/><text x="0.2500%" y="127.50"></text></g><g><title>dyld4::Loader::resolveSymbol(Diagnostics&amp;, dyld4::RuntimeState&amp;, int, char const*, bool, bool, void (unsigned int, unsigned int, dyld4::Loader::ResolvedSymbol const&amp;) block_pointer, bool) const (1 samples, 0.03%)</title><rect x="0.0000%" y="101" width="0.0350%" height="15" fill="rgb(250,228,42)" fg:x="0" fg:w="1"/><text x="0.2500%" y="111.50"></text></g><g><title>dyld4::Loader::hasExportedSymbol(Diagnostics&amp;, dyld4::RuntimeState&amp;, char const*, dyld4::Loader::ExportedSymbolMode, dyld4::Loader::ResolverMode, dyld4::Loader::ResolvedSymbol*, dyld3::Array&lt;dyld4::Loader const*&gt;*) const (1 samples, 0.03%)</title><rect x="0.0000%" y="85" width="0.0350%" height="15" fill="rgb(240,193,28)" fg:x="0" fg:w="1"/><text x="0.2500%" y="95.50"></text></g><g><title>dyld4::Loader::hasExportedSymbol(Diagnostics&amp;, dyld4::RuntimeState&amp;, char const*, dyld4::Loader::ExportedSymbolMode, dyld4::Loader::ResolverMode, dyld4::Loader::ResolvedSymbol*, dyld3::Array&lt;dyld4::Loader const*&gt;*) const (1 samples, 0.03%)</title><rect x="0.0000%" y="69" width="0.0350%" height="15" fill="rgb(216,20,37)" fg:x="0" fg:w="1"/><text x="0.2500%" y="79.50"></text></g><g><title>dyld4::PrebuiltLoader::dependent(dyld4::RuntimeState const&amp;, unsigned int, mach_o::LinkedDylibAttributes*) const (1 samples, 0.03%)</title><rect x="0.0000%" y="53" width="0.0350%" height="15" fill="rgb(206,188,39)" fg:x="0" fg:w="1"/><text x="0.2500%" y="63.50"></text></g><g><title>dyld4::Loader::LoaderRef::loader(dyld4::RuntimeState const&amp;) const (1 samples, 0.03%)</title><rect x="0.0000%" y="37" width="0.0350%" height="15" fill="rgb(217,207,13)" fg:x="0" fg:w="1"/><text x="0.2500%" y="47.50"></text></g><g><title>_free (15 samples, 0.52%)</title><rect x="0.0350%" y="197" width="0.5248%" height="15" fill="rgb(231,73,38)" fg:x="1" fg:w="15"/><text x="0.2850%" y="207.50"></text></g><g><title>_xzm_free (17 samples, 0.59%)</title><rect x="0.5598%" y="197" width="0.5948%" height="15" fill="rgb(225,20,46)" fg:x="16" fg:w="17"/><text x="0.8098%" y="207.50"></text></g><g><title>DYLD-STUB$$_platform_bzero (4 samples, 0.14%)</title><rect x="1.1896%" y="181" width="0.1400%" height="15" fill="rgb(210,31,41)" fg:x="34" fg:w="4"/><text x="1.4396%" y="191.50"></text></g><g><title>DYLD-STUB$$free (19 samples, 0.66%)</title><rect x="1.3296%" y="181" width="0.6648%" height="15" fill="rgb(221,200,47)" fg:x="38" fg:w="19"/><text x="1.5796%" y="191.50"></text></g><g><title>__bzero (1 samples, 0.03%)</title><rect x="1.9944%" y="181" width="0.0350%" height="15" fill="rgb(226,26,5)" fg:x="57" fg:w="1"/><text x="2.2444%" y="191.50"></text></g><g><title>__rustc::__rdl_dealloc (7 samples, 0.24%)</title><rect x="2.0294%" y="181" width="0.2449%" height="15" fill="rgb(249,33,26)" fg:x="58" fg:w="7"/><text x="2.2794%" y="191.50"></text></g><g><title>_free (110 samples, 3.85%)</title><rect x="2.2743%" y="181" width="3.8488%" height="15" fill="rgb(235,183,28)" fg:x="65" fg:w="110"/><text x="2.5243%" y="191.50">_free</text></g><g><title>_platform_memset (6 samples, 0.21%)</title><rect x="6.1232%" y="181" width="0.2099%" height="15" fill="rgb(221,5,38)" fg:x="175" fg:w="6"/><text x="6.3732%" y="191.50"></text></g><g><title>DYLD-STUB$$_platform_bzero (6 samples, 0.21%)</title><rect x="16.5500%" y="165" width="0.2099%" height="15" fill="rgb(247,18,42)" fg:x="473" fg:w="6"/><text x="16.8000%" y="175.50"></text></g><g><title>__bzero (2 samples, 0.07%)</title><rect x="16.7600%" y="165" width="0.0700%" height="15" fill="rgb(241,131,45)" fg:x="479" fg:w="2"/><text x="17.0100%" y="175.50"></text></g><g><title>alloc::alloc::dealloc (472 samples, 16.52%)</title><rect x="1.1547%" y="197" width="16.5150%" height="15" fill="rgb(249,31,29)" fg:x="33" fg:w="472"/><text x="1.4047%" y="207.50">alloc::alloc::dealloc</text></g><g><title>_xzm_free (324 samples, 11.34%)</title><rect x="6.3331%" y="181" width="11.3366%" height="15" fill="rgb(225,111,53)" fg:x="181" fg:w="324"/><text x="6.5831%" y="191.50">_xzm_free</text></g><g><title>_platform_memset (24 samples, 0.84%)</title><rect x="16.8300%" y="165" width="0.8397%" height="15" fill="rgb(238,160,17)" fg:x="481" fg:w="24"/><text x="17.0800%" y="175.50"></text></g><g><title>core::result::Result&lt;T,E&gt;::unwrap (4 samples, 0.14%)</title><rect x="17.6697%" y="197" width="0.1400%" height="15" fill="rgb(214,148,48)" fg:x="505" fg:w="4"/><text x="17.9197%" y="207.50"></text></g><g><title>profile_loop::main (5 samples, 0.17%)</title><rect x="17.8097%" y="197" width="0.1749%" height="15" fill="rgb(232,36,49)" fg:x="509" fg:w="5"/><text x="18.0597%" y="207.50"></text></g><g><title>std::io::stdio::_print (1 samples, 0.03%)</title><rect x="17.9496%" y="181" width="0.0350%" height="15" fill="rgb(209,103,24)" fg:x="513" fg:w="1"/><text x="18.1996%" y="191.50"></text></g><g><title>std::sync::once_lock::OnceLock&lt;T&gt;::initialize (1 samples, 0.03%)</title><rect x="17.9496%" y="165" width="0.0350%" height="15" fill="rgb(229,88,8)" fg:x="513" fg:w="1"/><text x="18.1996%" y="175.50"></text></g><g><title>std::sys::sync::once::queue::Once::call (1 samples, 0.03%)</title><rect x="17.9496%" y="149" width="0.0350%" height="15" fill="rgb(213,181,19)" fg:x="513" fg:w="1"/><text x="18.1996%" y="159.50"></text></g><g><title>std::sync::poison::once::Once::call_once_force::_{{closure}} (1 samples, 0.03%)</title><rect x="17.9496%" y="133" width="0.0350%" height="15" fill="rgb(254,191,54)" fg:x="513" fg:w="1"/><text x="18.1996%" y="143.50"></text></g><g><title>&lt;&amp;mut serde_json::de::Deserializer&lt;R&gt; as serde_core::de::Deserializer&gt;::deserialize_struct (9 samples, 0.31%)</title><rect x="17.9846%" y="181" width="0.3149%" height="15" fill="rgb(241,83,37)" fg:x="514" fg:w="9"/><text x="18.2346%" y="191.50"></text></g><g><title>&lt;alloc::raw_vec::RawVec&lt;T,A&gt; as core::ops::drop::Drop&gt;::drop (9 samples, 0.31%)</title><rect x="18.2995%" y="181" width="0.3149%" height="15" fill="rgb(233,36,39)" fg:x="523" fg:w="9"/><text x="18.5495%" y="191.50"></text></g><g><title>serde_json::de::Deserializer&lt;R&gt;::new (5 samples, 0.17%)</title><rect x="18.6144%" y="181" width="0.1749%" height="15" fill="rgb(226,3,54)" fg:x="532" fg:w="5"/><text x="18.8644%" y="191.50"></text></g><g><title>serde_json::de::from_trait (9 samples, 0.31%)</title><rect x="18.7894%" y="181" width="0.3149%" height="15" fill="rgb(245,192,40)" fg:x="537" fg:w="9"/><text x="19.0394%" y="191.50"></text></g><g><title>0x1005bf9f5 (10 samples, 0.35%)</title><rect x="19.1393%" y="165" width="0.3499%" height="15" fill="rgb(238,167,29)" fg:x="547" fg:w="10"/><text x="19.3893%" y="175.50"></text></g><g><title>0x1005bf9fd (9 samples, 0.31%)</title><rect x="19.4892%" y="165" width="0.3149%" height="15" fill="rgb(232,182,51)" fg:x="557" fg:w="9"/><text x="19.7392%" y="175.50"></text></g><g><title>0x1005bfa05 (1 samples, 0.03%)</title><rect x="19.8041%" y="165" width="0.0350%" height="15" fill="rgb(231,60,39)" fg:x="566" fg:w="1"/><text x="20.0541%" y="175.50"></text></g><g><title>0x1005bfa0d (5 samples, 0.17%)</title><rect x="19.8390%" y="165" width="0.1749%" height="15" fill="rgb(208,69,12)" fg:x="567" fg:w="5"/><text x="20.0890%" y="175.50"></text></g><g><title>0x1005bfa1d (4 samples, 0.14%)</title><rect x="20.0140%" y="165" width="0.1400%" height="15" fill="rgb(235,93,37)" fg:x="572" fg:w="4"/><text x="20.2640%" y="175.50"></text></g><g><title>0x1005bfa21 (1 samples, 0.03%)</title><rect x="20.1540%" y="165" width="0.0350%" height="15" fill="rgb(213,116,39)" fg:x="576" fg:w="1"/><text x="20.4040%" y="175.50"></text></g><g><title>0x1005bfa49 (5 samples, 0.17%)</title><rect x="20.1889%" y="165" width="0.1749%" height="15" fill="rgb(222,207,29)" fg:x="577" fg:w="5"/><text x="20.4389%" y="175.50"></text></g><g><title>0x1005bfa79 (4 samples, 0.14%)</title><rect x="20.3639%" y="165" width="0.1400%" height="15" fill="rgb(206,96,30)" fg:x="582" fg:w="4"/><text x="20.6139%" y="175.50"></text></g><g><title>0x1005bfa89 (2 samples, 0.07%)</title><rect x="20.5038%" y="165" width="0.0700%" height="15" fill="rgb(218,138,4)" fg:x="586" fg:w="2"/><text x="20.7538%" y="175.50"></text></g><g><title>0x1005bfa91 (1 samples, 0.03%)</title><rect x="20.5738%" y="165" width="0.0350%" height="15" fill="rgb(250,191,14)" fg:x="588" fg:w="1"/><text x="20.8238%" y="175.50"></text></g><g><title>0x1005bfaa1 (4 samples, 0.14%)</title><rect x="20.6088%" y="165" width="0.1400%" height="15" fill="rgb(239,60,40)" fg:x="589" fg:w="4"/><text x="20.8588%" y="175.50"></text></g><g><title>0x1005bfaad (3 samples, 0.10%)</title><rect x="20.7488%" y="165" width="0.1050%" height="15" fill="rgb(206,27,48)" fg:x="593" fg:w="3"/><text x="20.9988%" y="175.50"></text></g><g><title>0x1005bfae5 (2 samples, 0.07%)</title><rect x="20.8537%" y="165" width="0.0700%" height="15" fill="rgb(225,35,8)" fg:x="596" fg:w="2"/><text x="21.1037%" y="175.50"></text></g><g><title>0x1005bfaf5 (2 samples, 0.07%)</title><rect x="20.9237%" y="165" width="0.0700%" height="15" fill="rgb(250,213,24)" fg:x="598" fg:w="2"/><text x="21.1737%" y="175.50"></text></g><g><title>0x1005bfb05 (2 samples, 0.07%)</title><rect x="20.9937%" y="165" width="0.0700%" height="15" fill="rgb(247,123,22)" fg:x="600" fg:w="2"/><text x="21.2437%" y="175.50"></text></g><g><title>&lt;&amp;mut serde_json::de::Deserializer&lt;R&gt; as serde_core::de::Deserializer&gt;::deserialize_bool (3 samples, 0.10%)</title><rect x="21.0637%" y="165" width="0.1050%" height="15" fill="rgb(231,138,38)" fg:x="602" fg:w="3"/><text x="21.3137%" y="175.50"></text></g><g><title>&lt;&amp;mut serde_json::de::Deserializer&lt;R&gt; as serde_core::de::Deserializer&gt;::deserialize_seq (3 samples, 0.10%)</title><rect x="21.1686%" y="165" width="0.1050%" height="15" fill="rgb(231,145,46)" fg:x="605" fg:w="3"/><text x="21.4186%" y="175.50"></text></g><g><title>&lt;&amp;mut serde_json::de::Deserializer&lt;R&gt; as serde_core::de::Deserializer&gt;::deserialize_string (15 samples, 0.52%)</title><rect x="21.2736%" y="165" width="0.5248%" height="15" fill="rgb(251,118,11)" fg:x="608" fg:w="15"/><text x="21.5236%" y="175.50"></text></g><g><title>&lt;serde_json::read::SliceRead as serde_json::read::Read&gt;::peek (2 samples, 0.07%)</title><rect x="23.6179%" y="149" width="0.0700%" height="15" fill="rgb(217,147,25)" fg:x="675" fg:w="2"/><text x="23.8679%" y="159.50"></text></g><g><title>&lt;&amp;mut serde_json::de::Deserializer&lt;R&gt; as serde_core::de::Deserializer&gt;::deserialize_struct (62 samples, 2.17%)</title><rect x="21.7985%" y="165" width="2.1693%" height="15" fill="rgb(247,81,37)" fg:x="623" fg:w="62"/><text x="22.0485%" y="175.50">&lt;..</text></g><g><title>serde_json::de::Deserializer&lt;R&gt;::end_map (8 samples, 0.28%)</title><rect x="23.6879%" y="149" width="0.2799%" height="15" fill="rgb(209,12,38)" fg:x="677" fg:w="8"/><text x="23.9379%" y="159.50"></text></g><g><title>&lt;core::marker::PhantomData&lt;T&gt; as serde_core::de::DeserializeSeed&gt;::deserialize (1 samples, 0.03%)</title><rect x="23.9678%" y="165" width="0.0350%" height="15" fill="rgb(227,1,9)" fg:x="685" fg:w="1"/><text x="24.2178%" y="175.50"></text></g><g><title>&lt;core::result::Result&lt;T,E&gt; as core::ops::try_trait::Try&gt;::branch (4 samples, 0.14%)</title><rect x="24.0028%" y="165" width="0.1400%" height="15" fill="rgb(248,47,43)" fg:x="686" fg:w="4"/><text x="24.2528%" y="175.50"></text></g><g><title>&lt;serde_json::de::MapAccess&lt;R&gt; as serde_core::de::MapAccess&gt;::next_key_seed (52 samples, 1.82%)</title><rect x="24.1428%" y="165" width="1.8195%" height="15" fill="rgb(221,10,30)" fg:x="690" fg:w="52"/><text x="24.3928%" y="175.50">&lt;..</text></g><g><title>&lt;serde_json::de::MapAccess&lt;R&gt; as serde_core::de::MapAccess&gt;::next_key_seed::has_next_key (22 samples, 0.77%)</title><rect x="25.9622%" y="165" width="0.7698%" height="15" fill="rgb(210,229,1)" fg:x="742" fg:w="22"/><text x="26.2122%" y="175.50"></text></g><g><title>&lt;serde_json::de::MapAccess&lt;R&gt; as serde_core::de::MapAccess&gt;::next_key_seed::has_next_key (52 samples, 1.82%)</title><rect x="26.7320%" y="149" width="1.8195%" height="15" fill="rgb(222,148,37)" fg:x="764" fg:w="52"/><text x="26.9820%" y="159.50">&lt;..</text></g><g><title>&lt;serde_json::read::SliceRead as serde_json::read::Read&gt;::discard (1 samples, 0.03%)</title><rect x="28.5514%" y="149" width="0.0350%" height="15" fill="rgb(234,67,33)" fg:x="816" fg:w="1"/><text x="28.8014%" y="159.50"></text></g><g><title>&lt;serde_json::read::SliceRead as serde_json::read::Read&gt;::peek (43 samples, 1.50%)</title><rect x="28.5864%" y="149" width="1.5045%" height="15" fill="rgb(247,98,35)" fg:x="817" fg:w="43"/><text x="28.8364%" y="159.50"></text></g><g><title>&lt;serde_json::de::MapAccess&lt;R&gt; as serde_core::de::MapAccess&gt;::next_key_seed (111 samples, 3.88%)</title><rect x="26.7320%" y="165" width="3.8838%" height="15" fill="rgb(247,138,52)" fg:x="764" fg:w="111"/><text x="26.9820%" y="175.50">&lt;ser..</text></g><g><title>serde_json::de::Deserializer&lt;R&gt;::parse_whitespace (15 samples, 0.52%)</title><rect x="30.0910%" y="149" width="0.5248%" height="15" fill="rgb(213,79,30)" fg:x="860" fg:w="15"/><text x="30.3410%" y="159.50"></text></g><g><title>&lt;core::marker::PhantomData&lt;T&gt; as serde_core::de::DeserializeSeed&gt;::deserialize (4 samples, 0.14%)</title><rect x="30.6158%" y="149" width="0.1400%" height="15" fill="rgb(246,177,23)" fg:x="875" fg:w="4"/><text x="30.8658%" y="159.50"></text></g><g><title>&lt;serde_json::read::SliceRead as serde_json::read::Read&gt;::peek (2 samples, 0.07%)</title><rect x="30.7558%" y="149" width="0.0700%" height="15" fill="rgb(230,62,27)" fg:x="879" fg:w="2"/><text x="31.0058%" y="159.50"></text></g><g><title>&lt;serde_json::read::SliceRead as serde_json::read::Read&gt;::discard (14 samples, 0.49%)</title><rect x="30.8957%" y="133" width="0.4899%" height="15" fill="rgb(216,154,8)" fg:x="883" fg:w="14"/><text x="31.1457%" y="143.50"></text></g><g><title>&lt;serde_json::read::SliceRead as serde_json::read::Read&gt;::next (5 samples, 0.17%)</title><rect x="31.3856%" y="133" width="0.1749%" height="15" fill="rgb(244,35,45)" fg:x="897" fg:w="5"/><text x="31.6356%" y="143.50"></text></g><g><title>&lt;serde_json::read::SliceRead as serde_json::read::Read&gt;::peek (9 samples, 0.31%)</title><rect x="31.5605%" y="133" width="0.3149%" height="15" fill="rgb(251,115,12)" fg:x="902" fg:w="9"/><text x="31.8105%" y="143.50"></text></g><g><title>serde_json::de::Deserializer&lt;R&gt;::parse_integer (17 samples, 0.59%)</title><rect x="31.8754%" y="133" width="0.5948%" height="15" fill="rgb(240,54,50)" fg:x="911" fg:w="17"/><text x="32.1254%" y="143.50"></text></g><g><title>serde_json::de::Deserializer&lt;R&gt;::deserialize_number (62 samples, 2.17%)</title><rect x="30.8258%" y="149" width="2.1693%" height="15" fill="rgb(233,84,52)" fg:x="881" fg:w="62"/><text x="31.0758%" y="159.50">s..</text></g><g><title>serde_json::de::Deserializer&lt;R&gt;::parse_number (15 samples, 0.52%)</title><rect x="32.4703%" y="133" width="0.5248%" height="15" fill="rgb(207,117,47)" fg:x="928" fg:w="15"/><text x="32.7203%" y="143.50"></text></g><g><title>&lt;serde_json::de::MapAccess&lt;R&gt; as serde_core::de::MapAccess&gt;::next_value_seed (71 samples, 2.48%)</title><rect x="30.6158%" y="165" width="2.4843%" height="15" fill="rgb(249,43,39)" fg:x="875" fg:w="71"/><text x="30.8658%" y="175.50">&lt;s..</text></g><g><title>serde_json::de::Deserializer&lt;R&gt;::parse_integer (3 samples, 0.10%)</title><rect x="32.9951%" y="149" width="0.1050%" height="15" fill="rgb(209,38,44)" fg:x="943" fg:w="3"/><text x="33.2451%" y="159.50"></text></g><g><title>&lt;serde_json::de::MapKey&lt;R&gt; as serde_core::de::Deserializer&gt;::deserialize_any (335 samples, 11.72%)</title><rect x="33.1001%" y="165" width="11.7215%" height="15" fill="rgb(236,212,23)" fg:x="946" fg:w="335"/><text x="33.3501%" y="175.50">&lt;serde_json::de::..</text></g><g><title>&lt;serde_json::read::SliceRead as serde_json::read::Read&gt;::parse_str (318 samples, 11.13%)</title><rect x="33.6949%" y="149" width="11.1267%" height="15" fill="rgb(242,79,21)" fg:x="963" fg:w="318"/><text x="33.9449%" y="159.50">&lt;serde_json::rea..</text></g><g><title>core::str::converts::from_utf8 (157 samples, 5.49%)</title><rect x="39.3282%" y="133" width="5.4934%" height="15" fill="rgb(211,96,35)" fg:x="1124" fg:w="157"/><text x="39.5782%" y="143.50">core::s..</text></g><g><title>&lt;serde_json::read::SliceRead as serde_json::read::Read&gt;::discard (10 samples, 0.35%)</title><rect x="44.8216%" y="165" width="0.3499%" height="15" fill="rgb(253,215,40)" fg:x="1281" fg:w="10"/><text x="45.0716%" y="175.50"></text></g><g><title>&lt;serde_json::read::SliceRead as serde_json::read::Read&gt;::parse_str (22 samples, 0.77%)</title><rect x="45.1714%" y="165" width="0.7698%" height="15" fill="rgb(211,81,21)" fg:x="1291" fg:w="22"/><text x="45.4214%" y="175.50"></text></g><g><title>&lt;serde_json::read::SliceRead as serde_json::read::Read&gt;::peek (11 samples, 0.38%)</title><rect x="45.9412%" y="165" width="0.3849%" height="15" fill="rgb(208,190,38)" fg:x="1313" fg:w="11"/><text x="46.1912%" y="175.50"></text></g><g><title>&lt;serialization_runtime_analysis::_::&lt;impl serde_core::de::Deserialize for serialization_runtime_analysis::SmallFlat&gt;::deserialize::__Visitor as serde_core::de::Visitor&gt;::visit_map (94 samples, 3.29%)</title><rect x="46.3261%" y="165" width="3.2890%" height="15" fill="rgb(235,213,38)" fg:x="1324" fg:w="94"/><text x="46.5761%" y="175.50">&lt;se..</text></g><g><title>alloc::vec::Vec&lt;T,A&gt;::clear (5 samples, 0.17%)</title><rect x="49.6151%" y="165" width="0.1749%" height="15" fill="rgb(237,122,38)" fg:x="1418" fg:w="5"/><text x="49.8651%" y="175.50"></text></g><g><title>&lt;&amp;mut serde_json::de::Deserializer&lt;R&gt; as serde_core::de::Deserializer&gt;::deserialize_str (217 samples, 7.59%)</title><rect x="49.7901%" y="149" width="7.5927%" height="15" fill="rgb(244,218,35)" fg:x="1423" fg:w="217"/><text x="50.0401%" y="159.50">&lt;&amp;mut serd..</text></g><g><title>&lt;serde_json::read::SliceRead as serde_json::read::Read&gt;::parse_str (197 samples, 6.89%)</title><rect x="50.4899%" y="133" width="6.8929%" height="15" fill="rgb(240,68,47)" fg:x="1443" fg:w="197"/><text x="50.7399%" y="143.50">&lt;serde_js..</text></g><g><title>core::str::converts::from_utf8 (70 samples, 2.45%)</title><rect x="54.9335%" y="117" width="2.4493%" height="15" fill="rgb(210,16,53)" fg:x="1570" fg:w="70"/><text x="55.1835%" y="127.50">co..</text></g><g><title>&lt;&amp;mut serde_json::de::Deserializer&lt;R&gt; as serde_core::de::Deserializer&gt;::deserialize_string (9 samples, 0.31%)</title><rect x="57.3828%" y="149" width="0.3149%" height="15" fill="rgb(235,124,12)" fg:x="1640" fg:w="9"/><text x="57.6328%" y="159.50"></text></g><g><title>&lt;deduplicated_symbol&gt; (3 samples, 0.10%)</title><rect x="57.6977%" y="149" width="0.1050%" height="15" fill="rgb(224,169,11)" fg:x="1649" fg:w="3"/><text x="57.9477%" y="159.50"></text></g><g><title>&lt;serde_json::read::SliceRead as serde_json::read::Read&gt;::parse_str (12 samples, 0.42%)</title><rect x="57.8027%" y="149" width="0.4199%" height="15" fill="rgb(250,166,2)" fg:x="1652" fg:w="12"/><text x="58.0527%" y="159.50"></text></g><g><title>&lt;serde_json::read::SliceRead as serde_json::read::Read&gt;::peek (11 samples, 0.38%)</title><rect x="58.2225%" y="149" width="0.3849%" height="15" fill="rgb(242,216,29)" fg:x="1664" fg:w="11"/><text x="58.4725%" y="159.50"></text></g><g><title>_malloc_zone_malloc (11 samples, 0.38%)</title><rect x="58.6074%" y="149" width="0.3849%" height="15" fill="rgb(230,116,27)" fg:x="1675" fg:w="11"/><text x="58.8574%" y="159.50"></text></g><g><title>_platform_memmove (9 samples, 0.31%)</title><rect x="58.9923%" y="149" width="0.3149%" height="15" fill="rgb(228,99,48)" fg:x="1686" fg:w="9"/><text x="59.2423%" y="159.50"></text></g><g><title>_xzm_xzone_malloc (16 samples, 0.56%)</title><rect x="59.3072%" y="149" width="0.5598%" height="15" fill="rgb(253,11,6)" fg:x="1695" fg:w="16"/><text x="59.5572%" y="159.50"></text></g><g><title>&lt;deduplicated_symbol&gt; (19 samples, 0.66%)</title><rect x="59.8670%" y="133" width="0.6648%" height="15" fill="rgb(247,143,39)" fg:x="1711" fg:w="19"/><text x="60.1170%" y="143.50"></text></g><g><title>DYLD-STUB$$malloc (7 samples, 0.24%)</title><rect x="60.5318%" y="133" width="0.2449%" height="15" fill="rgb(236,97,10)" fg:x="1730" fg:w="7"/><text x="60.7818%" y="143.50"></text></g><g><title>__rustc::__rdl_alloc (13 samples, 0.45%)</title><rect x="60.7768%" y="133" width="0.4549%" height="15" fill="rgb(233,208,19)" fg:x="1737" fg:w="13"/><text x="61.0268%" y="143.50"></text></g><g><title>_malloc_zone_malloc (55 samples, 1.92%)</title><rect x="61.2316%" y="133" width="1.9244%" height="15" fill="rgb(216,164,2)" fg:x="1750" fg:w="55"/><text x="61.4816%" y="143.50">_..</text></g><g><title>alloc::alloc::alloc (143 samples, 5.00%)</title><rect x="59.8670%" y="149" width="5.0035%" height="15" fill="rgb(220,129,5)" fg:x="1711" fg:w="143"/><text x="60.1170%" y="159.50">alloc:..</text></g><g><title>_xzm_xzone_malloc (49 samples, 1.71%)</title><rect x="63.1561%" y="133" width="1.7145%" height="15" fill="rgb(242,17,10)" fg:x="1805" fg:w="49"/><text x="63.4061%" y="143.50"></text></g><g><title>alloc::raw_vec::RawVecInner&lt;A&gt;::try_allocate_in (13 samples, 0.45%)</title><rect x="64.8705%" y="149" width="0.4549%" height="15" fill="rgb(242,107,0)" fg:x="1854" fg:w="13"/><text x="65.1205%" y="159.50"></text></g><g><title>__rustc::__rust_no_alloc_shim_is_unstable_v2 (2 samples, 0.07%)</title><rect x="65.2554%" y="133" width="0.0700%" height="15" fill="rgb(251,28,31)" fg:x="1865" fg:w="2"/><text x="65.5054%" y="143.50"></text></g><g><title>core::intrinsics::unlikely (1 samples, 0.03%)</title><rect x="65.3254%" y="149" width="0.0350%" height="15" fill="rgb(233,223,10)" fg:x="1867" fg:w="1"/><text x="65.5754%" y="159.50"></text></g><g><title>DYLD-STUB$$memcpy (2 samples, 0.07%)</title><rect x="65.3604%" y="133" width="0.0700%" height="15" fill="rgb(215,21,27)" fg:x="1868" fg:w="2"/><text x="65.6104%" y="143.50"></text></g><g><title>core::ptr::copy_nonoverlapping (34 samples, 1.19%)</title><rect x="65.3604%" y="149" width="1.1896%" height="15" fill="rgb(232,23,21)" fg:x="1868" fg:w="34"/><text x="65.6104%" y="159.50"></text></g><g><title>_platform_memmove (32 samples, 1.12%)</title><rect x="65.4304%" y="133" width="1.1197%" height="15" fill="rgb(244,5,23)" fg:x="1870" fg:w="32"/><text x="65.6804%" y="143.50"></text></g><g><title>malloc (1 samples, 0.03%)</title><rect x="66.5500%" y="149" width="0.0350%" height="15" fill="rgb(226,81,46)" fg:x="1902" fg:w="1"/><text x="66.8000%" y="159.50"></text></g><g><title>serde_core::de::impls::_&lt;impl serde_core::de::Deserialize for alloc::string::String&gt;::deserialize (481 samples, 16.83%)</title><rect x="49.7901%" y="165" width="16.8300%" height="15" fill="rgb(247,70,30)" fg:x="1423" fg:w="481"/><text x="50.0401%" y="175.50">serde_core::de::impls::_&lt;i..</text></g><g><title>serde_json::de::Deserializer&lt;R&gt;::parse_whitespace (1 samples, 0.03%)</title><rect x="66.5850%" y="149" width="0.0350%" height="15" fill="rgb(212,68,19)" fg:x="1903" fg:w="1"/><text x="66.8350%" y="159.50"></text></g><g><title>&lt;&amp;mut serde_json::de::Deserializer&lt;R&gt; as serde_core::de::Deserializer&gt;::deserialize_string (27 samples, 0.94%)</title><rect x="66.8649%" y="133" width="0.9447%" height="15" fill="rgb(240,187,13)" fg:x="1911" fg:w="27"/><text x="67.1149%" y="143.50"></text></g><g><title>&lt;serde_core::de::impls::&lt;impl serde_core::de::Deserialize for alloc::vec::Vec&lt;T&gt;&gt;::deserialize::VecVisitor&lt;T&gt; as serde_core::de::Visitor&gt;::visit_seq (9 samples, 0.31%)</title><rect x="67.8097%" y="133" width="0.3149%" height="15" fill="rgb(223,113,26)" fg:x="1938" fg:w="9"/><text x="68.0597%" y="143.50"></text></g><g><title>&lt;serde_json::de::SeqAccess&lt;R&gt; as serde_core::de::SeqAccess&gt;::next_element_seed (26 samples, 0.91%)</title><rect x="68.1246%" y="133" width="0.9097%" height="15" fill="rgb(206,192,2)" fg:x="1947" fg:w="26"/><text x="68.3746%" y="143.50"></text></g><g><title>&lt;serde_json::de::SeqAccess&lt;R&gt; as serde_core::de::SeqAccess&gt;::next_element_seed::has_next_element (23 samples, 0.80%)</title><rect x="69.0343%" y="133" width="0.8048%" height="15" fill="rgb(241,108,4)" fg:x="1973" fg:w="23"/><text x="69.2843%" y="143.50"></text></g><g><title>&lt;serde_json::de::SeqAccess&lt;R&gt; as serde_core::de::SeqAccess&gt;::next_element_seed (49 samples, 1.71%)</title><rect x="69.8390%" y="133" width="1.7145%" height="15" fill="rgb(247,173,49)" fg:x="1996" fg:w="49"/><text x="70.0890%" y="143.50"></text></g><g><title>&lt;serde_json::de::SeqAccess&lt;R&gt; as serde_core::de::SeqAccess&gt;::next_element_seed::has_next_element (49 samples, 1.71%)</title><rect x="69.8390%" y="117" width="1.7145%" height="15" fill="rgb(224,114,35)" fg:x="1996" fg:w="49"/><text x="70.0890%" y="127.50"></text></g><g><title>&lt;serde_json::read::SliceRead as serde_json::read::Read&gt;::peek (1 samples, 0.03%)</title><rect x="71.5535%" y="133" width="0.0350%" height="15" fill="rgb(245,159,27)" fg:x="2045" fg:w="1"/><text x="71.8035%" y="143.50"></text></g><g><title>alloc::raw_vec::RawVecInner&lt;A&gt;::capacity (9 samples, 0.31%)</title><rect x="71.5885%" y="133" width="0.3149%" height="15" fill="rgb(245,172,44)" fg:x="2046" fg:w="9"/><text x="71.8385%" y="143.50"></text></g><g><title>&lt;deduplicated_symbol&gt; (2 samples, 0.07%)</title><rect x="72.4983%" y="101" width="0.0700%" height="15" fill="rgb(236,23,11)" fg:x="2072" fg:w="2"/><text x="72.7483%" y="111.50"></text></g><g><title>_malloc_zone_malloc (1 samples, 0.03%)</title><rect x="72.5682%" y="101" width="0.0350%" height="15" fill="rgb(205,117,38)" fg:x="2074" fg:w="1"/><text x="72.8182%" y="111.50"></text></g><g><title>_xzm_xzone_malloc (6 samples, 0.21%)</title><rect x="72.6032%" y="101" width="0.2099%" height="15" fill="rgb(237,72,25)" fg:x="2075" fg:w="6"/><text x="72.8532%" y="111.50"></text></g><g><title>&lt;deduplicated_symbol&gt; (16 samples, 0.56%)</title><rect x="73.0581%" y="85" width="0.5598%" height="15" fill="rgb(244,70,9)" fg:x="2088" fg:w="16"/><text x="73.3081%" y="95.50"></text></g><g><title>DYLD-STUB$$malloc (5 samples, 0.17%)</title><rect x="73.6179%" y="85" width="0.1749%" height="15" fill="rgb(217,125,39)" fg:x="2104" fg:w="5"/><text x="73.8679%" y="95.50"></text></g><g><title>__rustc::__rdl_alloc (3 samples, 0.10%)</title><rect x="73.7929%" y="85" width="0.1050%" height="15" fill="rgb(235,36,10)" fg:x="2109" fg:w="3"/><text x="74.0429%" y="95.50"></text></g><g><title>__rustc::__rust_no_alloc_shim_is_unstable_v2 (3 samples, 0.10%)</title><rect x="73.8978%" y="85" width="0.1050%" height="15" fill="rgb(251,123,47)" fg:x="2112" fg:w="3"/><text x="74.1478%" y="95.50"></text></g><g><title>_malloc_zone_malloc (27 samples, 0.94%)</title><rect x="74.0028%" y="85" width="0.9447%" height="15" fill="rgb(221,13,13)" fg:x="2115" fg:w="27"/><text x="74.2528%" y="95.50"></text></g><g><title>alloc::vec::Vec&lt;T,A&gt;::push_mut (98 samples, 3.43%)</title><rect x="71.9034%" y="133" width="3.4290%" height="15" fill="rgb(238,131,9)" fg:x="2055" fg:w="98"/><text x="72.1534%" y="143.50">all..</text></g><g><title>alloc::raw_vec::RawVec&lt;T,A&gt;::grow_one (94 samples, 3.29%)</title><rect x="72.0434%" y="117" width="3.2890%" height="15" fill="rgb(211,50,8)" fg:x="2059" fg:w="94"/><text x="72.2934%" y="127.50">all..</text></g><g><title>alloc::raw_vec::finish_grow (72 samples, 2.52%)</title><rect x="72.8132%" y="101" width="2.5192%" height="15" fill="rgb(245,182,24)" fg:x="2081" fg:w="72"/><text x="73.0632%" y="111.50">al..</text></g><g><title>_xzm_xzone_malloc (11 samples, 0.38%)</title><rect x="74.9475%" y="85" width="0.3849%" height="15" fill="rgb(242,14,37)" fg:x="2142" fg:w="11"/><text x="75.1975%" y="95.50"></text></g><g><title>alloc::vec::Vec&lt;T,A&gt;::with_capacity_in (3 samples, 0.10%)</title><rect x="75.3324%" y="133" width="0.1050%" height="15" fill="rgb(246,228,12)" fg:x="2153" fg:w="3"/><text x="75.5824%" y="143.50"></text></g><g><title>core::str::converts::from_utf8 (136 samples, 4.76%)</title><rect x="79.3562%" y="85" width="4.7586%" height="15" fill="rgb(213,55,15)" fg:x="2268" fg:w="136"/><text x="79.6062%" y="95.50">core::..</text></g><g><title>&lt;&amp;mut serde_json::de::Deserializer&lt;R&gt; as serde_core::de::Deserializer&gt;::deserialize_str (254 samples, 8.89%)</title><rect x="75.4374%" y="117" width="8.8873%" height="15" fill="rgb(209,9,3)" fg:x="2156" fg:w="254"/><text x="75.6874%" y="127.50">&lt;&amp;mut serde_j..</text></g><g><title>&lt;serde_json::read::SliceRead as serde_json::read::Read&gt;::parse_str (235 samples, 8.22%)</title><rect x="76.1022%" y="101" width="8.2225%" height="15" fill="rgb(230,59,30)" fg:x="2175" fg:w="235"/><text x="76.3522%" y="111.50">&lt;serde_json..</text></g><g><title>serde_json::read::SliceRead::skip_to_escape_slow (6 samples, 0.21%)</title><rect x="84.1148%" y="85" width="0.2099%" height="15" fill="rgb(209,121,21)" fg:x="2404" fg:w="6"/><text x="84.3648%" y="95.50"></text></g><g><title>&lt;&amp;mut serde_json::de::Deserializer&lt;R&gt; as serde_core::de::Deserializer&gt;::deserialize_string (7 samples, 0.24%)</title><rect x="84.3247%" y="117" width="0.2449%" height="15" fill="rgb(220,109,13)" fg:x="2410" fg:w="7"/><text x="84.5747%" y="127.50"></text></g><g><title>&lt;deduplicated_symbol&gt; (6 samples, 0.21%)</title><rect x="84.5696%" y="117" width="0.2099%" height="15" fill="rgb(232,18,1)" fg:x="2417" fg:w="6"/><text x="84.8196%" y="127.50"></text></g><g><title>&lt;serde_json::read::SliceRead as serde_json::read::Read&gt;::parse_str (24 samples, 0.84%)</title><rect x="84.7796%" y="117" width="0.8397%" height="15" fill="rgb(215,41,42)" fg:x="2423" fg:w="24"/><text x="85.0296%" y="127.50"></text></g><g><title>&lt;serde_json::read::SliceRead as serde_json::read::Read&gt;::peek (10 samples, 0.35%)</title><rect x="85.6193%" y="117" width="0.3499%" height="15" fill="rgb(224,123,36)" fg:x="2447" fg:w="10"/><text x="85.8693%" y="127.50"></text></g><g><title>_malloc_zone_malloc (6 samples, 0.21%)</title><rect x="85.9692%" y="117" width="0.2099%" height="15" fill="rgb(240,125,3)" fg:x="2457" fg:w="6"/><text x="86.2192%" y="127.50"></text></g><g><title>_platform_memmove (10 samples, 0.35%)</title><rect x="86.1791%" y="117" width="0.3499%" height="15" fill="rgb(205,98,50)" fg:x="2463" fg:w="10"/><text x="86.4291%" y="127.50"></text></g><g><title>_xzm_xzone_malloc (9 samples, 0.31%)</title><rect x="86.5290%" y="117" width="0.3149%" height="15" fill="rgb(205,185,37)" fg:x="2473" fg:w="9"/><text x="86.7790%" y="127.50"></text></g><g><title>&lt;deduplicated_symbol&gt; (50 samples, 1.75%)</title><rect x="86.8439%" y="101" width="1.7495%" height="15" fill="rgb(238,207,15)" fg:x="2482" fg:w="50"/><text x="87.0939%" y="111.50"></text></g><g><title>DYLD-STUB$$malloc (12 samples, 0.42%)</title><rect x="88.5934%" y="101" width="0.4199%" height="15" fill="rgb(213,199,42)" fg:x="2532" fg:w="12"/><text x="88.8434%" y="111.50"></text></g><g><title>__rustc::__rdl_alloc (26 samples, 0.91%)</title><rect x="89.0133%" y="101" width="0.9097%" height="15" fill="rgb(235,201,11)" fg:x="2544" fg:w="26"/><text x="89.2633%" y="111.50"></text></g><g><title>_malloc_zone_malloc (78 samples, 2.73%)</title><rect x="89.9230%" y="101" width="2.7292%" height="15" fill="rgb(207,46,11)" fg:x="2570" fg:w="78"/><text x="90.1730%" y="111.50">_m..</text></g><g><title>alloc::alloc::alloc (229 samples, 8.01%)</title><rect x="86.8439%" y="117" width="8.0126%" height="15" fill="rgb(241,35,35)" fg:x="2482" fg:w="229"/><text x="87.0939%" y="127.50">alloc::allo..</text></g><g><title>_xzm_xzone_malloc (63 samples, 2.20%)</title><rect x="92.6522%" y="101" width="2.2043%" height="15" fill="rgb(243,32,47)" fg:x="2648" fg:w="63"/><text x="92.9022%" y="111.50">_..</text></g><g><title>alloc::raw_vec::RawVecInner&lt;A&gt;::try_allocate_in (29 samples, 1.01%)</title><rect x="94.8565%" y="117" width="1.0147%" height="15" fill="rgb(247,202,23)" fg:x="2711" fg:w="29"/><text x="95.1065%" y="127.50"></text></g><g><title>__rustc::__rust_no_alloc_shim_is_unstable_v2 (11 samples, 0.38%)</title><rect x="95.4864%" y="101" width="0.3849%" height="15" fill="rgb(219,102,11)" fg:x="2729" fg:w="11"/><text x="95.7364%" y="111.50"></text></g><g><title>alloc::vec::Vec&lt;T,A&gt;::clear (5 samples, 0.17%)</title><rect x="95.8712%" y="117" width="0.1749%" height="15" fill="rgb(243,110,44)" fg:x="2740" fg:w="5"/><text x="96.1212%" y="127.50"></text></g><g><title>DYLD-STUB$$memcpy (1 samples, 0.03%)</title><rect x="96.0462%" y="101" width="0.0350%" height="15" fill="rgb(222,74,54)" fg:x="2745" fg:w="1"/><text x="96.2962%" y="111.50"></text></g><g><title>core::ptr::copy_nonoverlapping (37 samples, 1.29%)</title><rect x="96.0462%" y="117" width="1.2946%" height="15" fill="rgb(216,99,12)" fg:x="2745" fg:w="37"/><text x="96.2962%" y="127.50"></text></g><g><title>_platform_memmove (36 samples, 1.26%)</title><rect x="96.0812%" y="101" width="1.2596%" height="15" fill="rgb(226,22,26)" fg:x="2746" fg:w="36"/><text x="96.3312%" y="111.50"></text></g><g><title>serde_core::de::impls::_&lt;impl serde_core::de::Deserialize for alloc::string::String&gt;::deserialize (627 samples, 21.94%)</title><rect x="75.4374%" y="133" width="21.9384%" height="15" fill="rgb(217,163,10)" fg:x="2156" fg:w="627"/><text x="75.6874%" y="143.50">serde_core::de::impls::_&lt;impl serde..</text></g><g><title>serde_json::de::Deserializer&lt;R&gt;::parse_whitespace (1 samples, 0.03%)</title><rect x="97.3408%" y="117" width="0.0350%" height="15" fill="rgb(213,25,53)" fg:x="2782" fg:w="1"/><text x="97.5908%" y="127.50"></text></g><g><title>&lt;&amp;mut serde_json::de::Deserializer&lt;R&gt; as serde_core::de::Deserializer&gt;::deserialize_seq (882 samples, 30.86%)</title><rect x="66.6200%" y="149" width="30.8607%" height="15" fill="rgb(252,105,26)" fg:x="1904" fg:w="882"/><text x="66.8700%" y="159.50">&lt;&amp;mut serde_json::de::Deserializer&lt;R&gt; as serde_cor..</text></g><g><title>serde_json::de::Deserializer&lt;R&gt;::end_seq (3 samples, 0.10%)</title><rect x="97.3758%" y="133" width="0.1050%" height="15" fill="rgb(220,39,43)" fg:x="2783" fg:w="3"/><text x="97.6258%" y="143.50"></text></g><g><title>&lt;serde_core::de::impls::&lt;impl serde_core::de::Deserialize for alloc::vec::Vec&lt;T&gt;&gt;::deserialize::VecVisitor&lt;T&gt; as serde_core::de::Visitor&gt;::visit_seq (12 samples, 0.42%)</title><rect x="97.4808%" y="149" width="0.4199%" height="15" fill="rgb(229,68,48)" fg:x="2786" fg:w="12"/><text x="97.7308%" y="159.50"></text></g><g><title>&lt;serde_json::read::SliceRead as serde_json::read::Read&gt;::discard (1 samples, 0.03%)</title><rect x="97.9006%" y="149" width="0.0350%" height="15" fill="rgb(252,8,32)" fg:x="2798" fg:w="1"/><text x="98.1506%" y="159.50"></text></g><g><title>&lt;serde_json::read::SliceRead as serde_json::read::Read&gt;::peek (2 samples, 0.07%)</title><rect x="97.9356%" y="149" width="0.0700%" height="15" fill="rgb(223,20,43)" fg:x="2799" fg:w="2"/><text x="98.1856%" y="159.50"></text></g><g><title>serde_core::de::impls::_&lt;impl serde_core::de::Deserialize for alloc::vec::Vec&lt;T&gt;&gt;::deserialize (904 samples, 31.63%)</title><rect x="66.6200%" y="165" width="31.6305%" height="15" fill="rgb(229,81,49)" fg:x="1904" fg:w="904"/><text x="66.8700%" y="175.50">serde_core::de::impls::_&lt;impl serde_core::de::Deser..</text></g><g><title>serde_json::de::Deserializer&lt;R&gt;::parse_whitespace (7 samples, 0.24%)</title><rect x="98.0056%" y="149" width="0.2449%" height="15" fill="rgb(236,28,36)" fg:x="2801" fg:w="7"/><text x="98.2556%" y="159.50"></text></g><g><title>&lt;&amp;mut serde_json::de::Deserializer&lt;R&gt; as serde_core::de::Deserializer&gt;::deserialize_bool (5 samples, 0.17%)</title><rect x="98.2505%" y="149" width="0.1749%" height="15" fill="rgb(249,185,26)" fg:x="2808" fg:w="5"/><text x="98.5005%" y="159.50"></text></g><g><title>&lt;serde_json::read::SliceRead as serde_json::read::Read&gt;::discard (3 samples, 0.10%)</title><rect x="98.4255%" y="149" width="0.1050%" height="15" fill="rgb(249,174,33)" fg:x="2813" fg:w="3"/><text x="98.6755%" y="159.50"></text></g><g><title>&lt;serde_json::read::SliceRead as serde_json::read::Read&gt;::next (9 samples, 0.31%)</title><rect x="98.5304%" y="149" width="0.3149%" height="15" fill="rgb(233,201,37)" fg:x="2816" fg:w="9"/><text x="98.7804%" y="159.50"></text></g><g><title>&lt;serde_json::read::SliceRead as serde_json::read::Read&gt;::peek (6 samples, 0.21%)</title><rect x="98.8453%" y="149" width="0.2099%" height="15" fill="rgb(221,78,26)" fg:x="2825" fg:w="6"/><text x="99.0953%" y="159.50"></text></g><g><title>serde_core::de::impls::_&lt;impl serde_core::de::Deserialize for bool&gt;::deserialize (26 samples, 0.91%)</title><rect x="98.2505%" y="165" width="0.9097%" height="15" fill="rgb(250,127,30)" fg:x="2808" fg:w="26"/><text x="98.5005%" y="175.50"></text></g><g><title>serde_json::de::Deserializer&lt;R&gt;::parse_whitespace (3 samples, 0.10%)</title><rect x="99.0553%" y="149" width="0.1050%" height="15" fill="rgb(230,49,44)" fg:x="2831" fg:w="3"/><text x="99.3053%" y="159.50"></text></g><g><title>serde_json::de::Deserializer&lt;R&gt;::eat_char (2 samples, 0.07%)</title><rect x="99.1603%" y="165" width="0.0700%" height="15" fill="rgb(229,67,23)" fg:x="2834" fg:w="2"/><text x="99.4103%" y="175.50"></text></g><g><title>serde_json::de::Deserializer&lt;R&gt;::parse_object_colon (2 samples, 0.07%)</title><rect x="99.2302%" y="165" width="0.0700%" height="15" fill="rgb(249,83,47)" fg:x="2836" fg:w="2"/><text x="99.4802%" y="175.50"></text></g><g><title>serde_json::de::from_slice (2,339 samples, 81.84%)</title><rect x="17.9846%" y="197" width="81.8404%" height="15" fill="rgb(215,43,3)" fg:x="514" fg:w="2339"/><text x="18.2346%" y="207.50">serde_json::de::from_slice</text></g><g><title>serialization_runtime_analysis::_::_&lt;impl serde_core::de::Deserialize for serialization_runtime_analysis::SmallFlat&gt;::deserialize (2,307 samples, 80.72%)</title><rect x="19.1043%" y="181" width="80.7208%" height="15" fill="rgb(238,154,13)" fg:x="546" fg:w="2307"/><text x="19.3543%" y="191.50">serialization_runtime_analysis::_::_&lt;impl serde_core::de::Deserialize for serialization_runtime_analysis::SmallFlat&gt;::deserialize</text></g><g><title>serde_json::de::Deserializer&lt;R&gt;::parse_whitespace (15 samples, 0.52%)</title><rect x="99.3002%" y="165" width="0.5248%" height="15" fill="rgb(219,56,2)" fg:x="2838" fg:w="15"/><text x="99.5502%" y="175.50"></text></g><g><title>all (2,858 samples, 100%)</title><rect x="0.0000%" y="293" width="100.0000%" height="15" fill="rgb(233,0,4)" fg:x="0" fg:w="2858"/><text x="0.2500%" y="303.50"></text></g><g><title>start (2,858 samples, 100.00%)</title><rect x="0.0000%" y="277" width="100.0000%" height="15" fill="rgb(235,30,7)" fg:x="0" fg:w="2858"/><text x="0.2500%" y="287.50">start</text></g><g><title>main (2,857 samples, 99.97%)</title><rect x="0.0350%" y="261" width="99.9650%" height="15" fill="rgb(250,79,13)" fg:x="1" fg:w="2857"/><text x="0.2850%" y="271.50">main</text></g><g><title>std::rt::lang_start_internal (2,857 samples, 99.97%)</title><rect x="0.0350%" y="245" width="99.9650%" height="15" fill="rgb(211,146,34)" fg:x="1" fg:w="2857"/><text x="0.2850%" y="255.50">std::rt::lang_start_internal</text></g><g><title>std::rt::lang_start::_{{closure}} (2,857 samples, 99.97%)</title><rect x="0.0350%" y="229" width="99.9650%" height="15" fill="rgb(228,22,38)" fg:x="1" fg:w="2857"/><text x="0.2850%" y="239.50">std::rt::lang_start::_{{closure}}</text></g><g><title>core::ops::function::FnOnce::call_once (2,857 samples, 99.97%)</title><rect x="0.0350%" y="213" width="99.9650%" height="15" fill="rgb(235,168,5)" fg:x="1" fg:w="2857"/><text x="0.2850%" y="223.50">core::ops::function::FnOnce::call_once</text></g><g><title>serde_json::de::from_trait (5 samples, 0.17%)</title><rect x="99.8251%" y="197" width="0.1749%" height="15" fill="rgb(221,155,16)" fg:x="2853" fg:w="5"/><text x="100.0751%" y="207.50"></text></g></svg></svg>

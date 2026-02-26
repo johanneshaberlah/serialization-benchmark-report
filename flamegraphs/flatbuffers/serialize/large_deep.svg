@@ -1,0 +1,491 @@
+<?xml version="1.0" standalone="no"?><!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd"><svg version="1.1" width="1200" height="358" onload="init(evt)" viewBox="0 0 1200 358" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:fg="http://github.com/jonhoo/inferno"><!--Flame graph stack visualization. See https://github.com/brendangregg/FlameGraph for latest version, and http://www.brendangregg.com/flamegraphs.html for examples.--><!--NOTES: --><defs><linearGradient id="background" y1="0" y2="1" x1="0" x2="0"><stop stop-color="#eeeeee" offset="5%"/><stop stop-color="#eeeeb0" offset="95%"/></linearGradient></defs><style type="text/css">
+text { font-family:monospace; font-size:12px }
+#title { text-anchor:middle; font-size:17px; }
+#matched { text-anchor:end; }
+#search { text-anchor:end; opacity:0.1; cursor:pointer; }
+#search:hover, #search.show { opacity:1; }
+#subtitle { text-anchor:middle; font-color:rgb(160,160,160); }
+#unzoom { cursor:pointer; }
+#frames > *:hover { stroke:black; stroke-width:0.5; cursor:pointer; }
+.hide { display:none; }
+.parent { opacity:0.5; }
+</style><script type="text/ecmascript"><![CDATA[
+        var nametype = 'Function:';
+        var fontsize = 12;
+        var fontwidth = 0.59;
+        var xpad = 10;
+        var inverted = false;
+        var searchcolor = 'rgb(230,0,230)';
+        var fluiddrawing = true;
+        var truncate_text_right = false;
+    ]]><![CDATA["use strict";
+var details, searchbtn, unzoombtn, matchedtxt, svg, searching, frames, known_font_width;
+function init(evt) {
+    details = document.getElementById("details").firstChild;
+    searchbtn = document.getElementById("search");
+    unzoombtn = document.getElementById("unzoom");
+    matchedtxt = document.getElementById("matched");
+    svg = document.getElementsByTagName("svg")[0];
+    frames = document.getElementById("frames");
+    known_font_width = get_monospace_width(frames);
+    total_samples = parseInt(frames.attributes.total_samples.value);
+    searching = 0;
+
+    // Use GET parameters to restore a flamegraph's state.
+    var restore_state = function() {
+        var params = get_params();
+        if (params.x && params.y)
+            zoom(find_group(document.querySelector('[*|x="' + params.x + '"][y="' + params.y + '"]')));
+        if (params.s)
+            search(params.s);
+    };
+
+    if (fluiddrawing) {
+        // Make width dynamic so the SVG fits its parent's width.
+        svg.removeAttribute("width");
+        // Edge requires us to have a viewBox that gets updated with size changes.
+        var isEdge = /Edge\/\d./i.test(navigator.userAgent);
+        if (!isEdge) {
+            svg.removeAttribute("viewBox");
+        }
+        var update_for_width_change = function() {
+            if (isEdge) {
+                svg.attributes.viewBox.value = "0 0 " + svg.width.baseVal.value + " " + svg.height.baseVal.value;
+            }
+
+            // Keep consistent padding on left and right of frames container.
+            frames.attributes.width.value = svg.width.baseVal.value - xpad * 2;
+
+            // Text truncation needs to be adjusted for the current width.
+            update_text_for_elements(frames.children);
+
+            // Keep search elements at a fixed distance from right edge.
+            var svgWidth = svg.width.baseVal.value;
+            searchbtn.attributes.x.value = svgWidth - xpad;
+            matchedtxt.attributes.x.value = svgWidth - xpad;
+        };
+        window.addEventListener('resize', function() {
+            update_for_width_change();
+        });
+        // This needs to be done asynchronously for Safari to work.
+        setTimeout(function() {
+            unzoom();
+            update_for_width_change();
+            restore_state();
+        }, 0);
+    } else {
+        restore_state();
+    }
+}
+// event listeners
+window.addEventListener("click", function(e) {
+    var target = find_group(e.target);
+    if (target) {
+        if (target.nodeName == "a") {
+            if (e.ctrlKey === false) return;
+            e.preventDefault();
+        }
+        if (target.classList.contains("parent")) unzoom();
+        zoom(target);
+
+        // set parameters for zoom state
+        var el = target.querySelector("rect");
+        if (el && el.attributes && el.attributes.y && el.attributes["fg:x"]) {
+            var params = get_params()
+            params.x = el.attributes["fg:x"].value;
+            params.y = el.attributes.y.value;
+            history.replaceState(null, null, parse_params(params));
+        }
+    }
+    else if (e.target.id == "unzoom") {
+        unzoom();
+
+        // remove zoom state
+        var params = get_params();
+        if (params.x) delete params.x;
+        if (params.y) delete params.y;
+        history.replaceState(null, null, parse_params(params));
+    }
+    else if (e.target.id == "search") search_prompt();
+}, false)
+// mouse-over for info
+// show
+window.addEventListener("mouseover", function(e) {
+    var target = find_group(e.target);
+    if (target) details.nodeValue = nametype + " " + g_to_text(target);
+}, false)
+// clear
+window.addEventListener("mouseout", function(e) {
+    var target = find_group(e.target);
+    if (target) details.nodeValue = ' ';
+}, false)
+// ctrl-F for search
+window.addEventListener("keydown",function (e) {
+    if (e.keyCode === 114 || (e.ctrlKey && e.keyCode === 70)) {
+        e.preventDefault();
+        search_prompt();
+    }
+}, false)
+// functions
+function get_params() {
+    var params = {};
+    var paramsarr = window.location.search.substr(1).split('&');
+    for (var i = 0; i < paramsarr.length; ++i) {
+        var tmp = paramsarr[i].split("=");
+        if (!tmp[0] || !tmp[1]) continue;
+        params[tmp[0]]  = decodeURIComponent(tmp[1]);
+    }
+    return params;
+}
+function parse_params(params) {
+    var uri = "?";
+    for (var key in params) {
+        uri += key + '=' + encodeURIComponent(params[key]) + '&';
+    }
+    if (uri.slice(-1) == "&")
+        uri = uri.substring(0, uri.length - 1);
+    if (uri == '?')
+        uri = window.location.href.split('?')[0];
+    return uri;
+}
+function find_child(node, selector) {
+    var children = node.querySelectorAll(selector);
+    if (children.length) return children[0];
+    return;
+}
+function find_group(node) {
+    var parent = node.parentElement;
+    if (!parent) return;
+    if (parent.id == "frames") return node;
+    return find_group(parent);
+}
+function orig_save(e, attr, val) {
+    if (e.attributes["fg:orig_" + attr] != undefined) return;
+    if (e.attributes[attr] == undefined) return;
+    if (val == undefined) val = e.attributes[attr].value;
+    e.setAttribute("fg:orig_" + attr, val);
+}
+function orig_load(e, attr) {
+    if (e.attributes["fg:orig_"+attr] == undefined) return;
+    e.attributes[attr].value = e.attributes["fg:orig_" + attr].value;
+    e.removeAttribute("fg:orig_" + attr);
+}
+function g_to_text(e) {
+    var text = find_child(e, "title").firstChild.nodeValue;
+    return (text)
+}
+function g_to_func(e) {
+    var func = g_to_text(e);
+    // if there's any manipulation we want to do to the function
+    // name before it's searched, do it here before returning.
+    return (func);
+}
+function get_monospace_width(frames) {
+    // Given the id="frames" element, return the width of text characters if
+    // this is a monospace font, otherwise return 0.
+    text = find_child(frames.children[0], "text");
+    originalContent = text.textContent;
+    text.textContent = "!";
+    bangWidth = text.getComputedTextLength();
+    text.textContent = "W";
+    wWidth = text.getComputedTextLength();
+    text.textContent = originalContent;
+    if (bangWidth === wWidth) {
+        return bangWidth;
+    } else {
+        return 0;
+    }
+}
+function update_text_for_elements(elements) {
+    // In order to render quickly in the browser, you want to do one pass of
+    // reading attributes, and one pass of mutating attributes. See
+    // https://web.dev/avoid-large-complex-layouts-and-layout-thrashing/ for details.
+
+    // Fall back to inefficient calculation, if we're variable-width font.
+    // TODO This should be optimized somehow too.
+    if (known_font_width === 0) {
+        for (var i = 0; i < elements.length; i++) {
+            update_text(elements[i]);
+        }
+        return;
+    }
+
+    var textElemNewAttributes = [];
+    for (var i = 0; i < elements.length; i++) {
+        var e = elements[i];
+        var r = find_child(e, "rect");
+        var t = find_child(e, "text");
+        var w = parseFloat(r.attributes.width.value) * frames.attributes.width.value / 100 - 3;
+        var txt = find_child(e, "title").textContent.replace(/\([^(]*\)$/,"");
+        var newX = format_percent((parseFloat(r.attributes.x.value) + (100 * 3 / frames.attributes.width.value)));
+
+        // Smaller than this size won't fit anything
+        if (w < 2 * known_font_width) {
+            textElemNewAttributes.push([newX, ""]);
+            continue;
+        }
+
+        // Fit in full text width
+        if (txt.length * known_font_width < w) {
+            textElemNewAttributes.push([newX, txt]);
+            continue;
+        }
+
+        var substringLength = Math.floor(w / known_font_width) - 2;
+        if (truncate_text_right) {
+            // Truncate the right side of the text.
+            textElemNewAttributes.push([newX, txt.substring(0, substringLength) + ".."]);
+            continue;
+        } else {
+            // Truncate the left side of the text.
+            textElemNewAttributes.push([newX, ".." + txt.substring(txt.length - substringLength, txt.length)]);
+            continue;
+        }
+    }
+
+    console.assert(textElemNewAttributes.length === elements.length, "Resize failed, please file a bug at https://github.com/jonhoo/inferno/");
+
+    // Now that we know new textContent, set it all in one go so we don't refresh a bazillion times.
+    for (var i = 0; i < elements.length; i++) {
+        var e = elements[i];
+        var values = textElemNewAttributes[i];
+        var t = find_child(e, "text");
+        t.attributes.x.value = values[0];
+        t.textContent = values[1];
+    }
+}
+
+function update_text(e) {
+    var r = find_child(e, "rect");
+    var t = find_child(e, "text");
+    var w = parseFloat(r.attributes.width.value) * frames.attributes.width.value / 100 - 3;
+    var txt = find_child(e, "title").textContent.replace(/\([^(]*\)$/,"");
+    t.attributes.x.value = format_percent((parseFloat(r.attributes.x.value) + (100 * 3 / frames.attributes.width.value)));
+
+    // Smaller than this size won't fit anything
+    if (w < 2 * fontsize * fontwidth) {
+        t.textContent = "";
+        return;
+    }
+    t.textContent = txt;
+    // Fit in full text width
+    if (t.getComputedTextLength() < w)
+        return;
+    if (truncate_text_right) {
+        // Truncate the right side of the text.
+        for (var x = txt.length - 2; x > 0; x--) {
+            if (t.getSubStringLength(0, x + 2) <= w) {
+                t.textContent = txt.substring(0, x) + "..";
+                return;
+            }
+        }
+    } else {
+        // Truncate the left side of the text.
+        for (var x = 2; x < txt.length; x++) {
+            if (t.getSubStringLength(x - 2, txt.length) <= w) {
+                t.textContent = ".." + txt.substring(x, txt.length);
+                return;
+            }
+        }
+    }
+    t.textContent = "";
+}
+// zoom
+function zoom_reset(e) {
+    if (e.tagName == "rect") {
+        e.attributes.x.value = format_percent(100 * parseInt(e.attributes["fg:x"].value) / total_samples);
+        e.attributes.width.value = format_percent(100 * parseInt(e.attributes["fg:w"].value) / total_samples);
+    }
+    if (e.childNodes == undefined) return;
+    for(var i = 0, c = e.childNodes; i < c.length; i++) {
+        zoom_reset(c[i]);
+    }
+}
+function zoom_child(e, x, zoomed_width_samples) {
+    if (e.tagName == "text") {
+        var parent_x = parseFloat(find_child(e.parentNode, "rect[x]").attributes.x.value);
+        e.attributes.x.value = format_percent(parent_x + (100 * 3 / frames.attributes.width.value));
+    } else if (e.tagName == "rect") {
+        e.attributes.x.value = format_percent(100 * (parseInt(e.attributes["fg:x"].value) - x) / zoomed_width_samples);
+        e.attributes.width.value = format_percent(100 * parseInt(e.attributes["fg:w"].value) / zoomed_width_samples);
+    }
+    if (e.childNodes == undefined) return;
+    for(var i = 0, c = e.childNodes; i < c.length; i++) {
+        zoom_child(c[i], x, zoomed_width_samples);
+    }
+}
+function zoom_parent(e) {
+    if (e.attributes) {
+        if (e.attributes.x != undefined) {
+            e.attributes.x.value = "0.0%";
+        }
+        if (e.attributes.width != undefined) {
+            e.attributes.width.value = "100.0%";
+        }
+    }
+    if (e.childNodes == undefined) return;
+    for(var i = 0, c = e.childNodes; i < c.length; i++) {
+        zoom_parent(c[i]);
+    }
+}
+function zoom(node) {
+    var attr = find_child(node, "rect").attributes;
+    var width = parseInt(attr["fg:w"].value);
+    var xmin = parseInt(attr["fg:x"].value);
+    var xmax = xmin + width;
+    var ymin = parseFloat(attr.y.value);
+    unzoombtn.classList.remove("hide");
+    var el = frames.children;
+    var to_update_text = [];
+    for (var i = 0; i < el.length; i++) {
+        var e = el[i];
+        var a = find_child(e, "rect").attributes;
+        var ex = parseInt(a["fg:x"].value);
+        var ew = parseInt(a["fg:w"].value);
+        // Is it an ancestor
+        if (!inverted) {
+            var upstack = parseFloat(a.y.value) > ymin;
+        } else {
+            var upstack = parseFloat(a.y.value) < ymin;
+        }
+        if (upstack) {
+            // Direct ancestor
+            if (ex <= xmin && (ex+ew) >= xmax) {
+                e.classList.add("parent");
+                zoom_parent(e);
+                to_update_text.push(e);
+            }
+            // not in current path
+            else
+                e.classList.add("hide");
+        }
+        // Children maybe
+        else {
+            // no common path
+            if (ex < xmin || ex >= xmax) {
+                e.classList.add("hide");
+            }
+            else {
+                zoom_child(e, xmin, width);
+                to_update_text.push(e);
+            }
+        }
+    }
+    update_text_for_elements(to_update_text);
+}
+function unzoom() {
+    unzoombtn.classList.add("hide");
+    var el = frames.children;
+    for(var i = 0; i < el.length; i++) {
+        el[i].classList.remove("parent");
+        el[i].classList.remove("hide");
+        zoom_reset(el[i]);
+    }
+    update_text_for_elements(el);
+}
+// search
+function reset_search() {
+    var el = document.querySelectorAll("#frames rect");
+    for (var i = 0; i < el.length; i++) {
+        orig_load(el[i], "fill")
+    }
+    var params = get_params();
+    delete params.s;
+    history.replaceState(null, null, parse_params(params));
+}
+function search_prompt() {
+    if (!searching) {
+        var term = prompt("Enter a search term (regexp " +
+            "allowed, eg: ^ext4_)", "");
+        if (term != null) {
+            search(term)
+        }
+    } else {
+        reset_search();
+        searching = 0;
+        searchbtn.classList.remove("show");
+        searchbtn.firstChild.nodeValue = "Search"
+        matchedtxt.classList.add("hide");
+        matchedtxt.firstChild.nodeValue = ""
+    }
+}
+function search(term) {
+    var re = new RegExp(term);
+    var el = frames.children;
+    var matches = new Object();
+    var maxwidth = 0;
+    for (var i = 0; i < el.length; i++) {
+        var e = el[i];
+        // Skip over frames which are either not visible, or below the zoomed-to frame
+        if (e.classList.contains("hide") || e.classList.contains("parent")) {
+            continue;
+        }
+        var func = g_to_func(e);
+        var rect = find_child(e, "rect");
+        if (func == null || rect == null)
+            continue;
+        // Save max width. Only works as we have a root frame
+        var w = parseInt(rect.attributes["fg:w"].value);
+        if (w > maxwidth)
+            maxwidth = w;
+        if (func.match(re)) {
+            // highlight
+            var x = parseInt(rect.attributes["fg:x"].value);
+            orig_save(rect, "fill");
+            rect.attributes.fill.value = searchcolor;
+            // remember matches
+            if (matches[x] == undefined) {
+                matches[x] = w;
+            } else {
+                if (w > matches[x]) {
+                    // overwrite with parent
+                    matches[x] = w;
+                }
+            }
+            searching = 1;
+        }
+    }
+    if (!searching)
+        return;
+    var params = get_params();
+    params.s = term;
+    history.replaceState(null, null, parse_params(params));
+
+    searchbtn.classList.add("show");
+    searchbtn.firstChild.nodeValue = "Reset Search";
+    // calculate percent matched, excluding vertical overlap
+    var count = 0;
+    var lastx = -1;
+    var lastw = 0;
+    var keys = Array();
+    for (k in matches) {
+        if (matches.hasOwnProperty(k))
+            keys.push(k);
+    }
+    // sort the matched frames by their x location
+    // ascending, then width descending
+    keys.sort(function(a, b){
+        return a - b;
+    });
+    // Step through frames saving only the biggest bottom-up frames
+    // thanks to the sort order. This relies on the tree property
+    // where children are always smaller than their parents.
+    for (var k in keys) {
+        var x = parseInt(keys[k]);
+        var w = matches[keys[k]];
+        if (x >= lastx + lastw) {
+            count += w;
+            lastx = x;
+            lastw = w;
+        }
+    }
+    // display matched percent
+    matchedtxt.classList.remove("hide");
+    var pct = 100 * count / maxwidth;
+    if (pct != 100) pct = pct.toFixed(1);
+    matchedtxt.firstChild.nodeValue = "Matched: " + pct + "%";
+}
+function format_percent(n) {
+    return n.toFixed(4) + "%";
+}
+]]></script><rect x="0" y="0" width="100%" height="358" fill="url(#background)"/><text id="title" fill="rgb(0,0,0)" x="50.0000%" y="24.00">Flame Graph</text><text id="details" fill="rgb(0,0,0)" x="10" y="341.00"> </text><text id="unzoom" class="hide" fill="rgb(0,0,0)" x="10" y="24.00">Reset Zoom</text><text id="search" fill="rgb(0,0,0)" x="1190" y="24.00">Search</text><text id="matched" fill="rgb(0,0,0)" x="1190" y="341.00"> </text><svg id="frames" x="10" width="1180" total_samples="11021"><g><title>_xzm_free (13 samples, 0.12%)</title><rect x="0.0181%" y="213" width="0.1180%" height="15" fill="rgb(227,0,7)" fg:x="2" fg:w="13"/><text x="0.2681%" y="223.50"></text></g><g><title>DYLD-STUB$$free (6 samples, 0.05%)</title><rect x="0.1361%" y="197" width="0.0544%" height="15" fill="rgb(217,0,24)" fg:x="15" fg:w="6"/><text x="0.3861%" y="207.50"></text></g><g><title>_free (27 samples, 0.24%)</title><rect x="0.1996%" y="197" width="0.2450%" height="15" fill="rgb(221,193,54)" fg:x="22" fg:w="27"/><text x="0.4496%" y="207.50"></text></g><g><title>_platform_memset (4 samples, 0.04%)</title><rect x="0.4446%" y="197" width="0.0363%" height="15" fill="rgb(248,212,6)" fg:x="49" fg:w="4"/><text x="0.6946%" y="207.50"></text></g><g><title>DYLD-STUB$$mach_absolute_time (5 samples, 0.05%)</title><rect x="1.4971%" y="181" width="0.0454%" height="15" fill="rgb(208,68,35)" fg:x="165" fg:w="5"/><text x="1.7471%" y="191.50"></text></g><g><title>__bzero (19 samples, 0.17%)</title><rect x="1.5425%" y="181" width="0.1724%" height="15" fill="rgb(232,128,0)" fg:x="170" fg:w="19"/><text x="1.7925%" y="191.50"></text></g><g><title>_platform_memset (75 samples, 0.68%)</title><rect x="1.7149%" y="181" width="0.6805%" height="15" fill="rgb(207,160,47)" fg:x="189" fg:w="75"/><text x="1.9649%" y="191.50"></text></g><g><title>_xzm_free (461 samples, 4.18%)</title><rect x="0.4809%" y="197" width="4.1829%" height="15" fill="rgb(228,23,34)" fg:x="53" fg:w="461"/><text x="0.7309%" y="207.50">_xzm_..</text></g><g><title>mach_absolute_time (250 samples, 2.27%)</title><rect x="2.3954%" y="181" width="2.2684%" height="15" fill="rgb(218,30,26)" fg:x="264" fg:w="250"/><text x="2.6454%" y="191.50">m..</text></g><g><title>free (5 samples, 0.05%)</title><rect x="4.6638%" y="197" width="0.0454%" height="15" fill="rgb(220,122,19)" fg:x="514" fg:w="5"/><text x="4.9138%" y="207.50"></text></g><g><title>alloc::alloc::dealloc (513 samples, 4.65%)</title><rect x="0.1361%" y="213" width="4.6548%" height="15" fill="rgb(250,228,42)" fg:x="15" fg:w="513"/><text x="0.3861%" y="223.50">alloc..</text></g><g><title>mach_absolute_time (9 samples, 0.08%)</title><rect x="4.7092%" y="197" width="0.0817%" height="15" fill="rgb(240,193,28)" fg:x="519" fg:w="9"/><text x="4.9592%" y="207.50"></text></g><g><title>&lt;deduplicated_symbol&gt; (55 samples, 0.50%)</title><rect x="4.8634%" y="197" width="0.4990%" height="15" fill="rgb(216,20,37)" fg:x="536" fg:w="55"/><text x="5.1134%" y="207.50"></text></g><g><title>_free (4 samples, 0.04%)</title><rect x="5.3625%" y="197" width="0.0363%" height="15" fill="rgb(206,188,39)" fg:x="591" fg:w="4"/><text x="5.6125%" y="207.50"></text></g><g><title>_platform_memmove (9 samples, 0.08%)</title><rect x="5.4079%" y="197" width="0.0817%" height="15" fill="rgb(217,207,13)" fg:x="596" fg:w="9"/><text x="5.6579%" y="207.50"></text></g><g><title>_xzm_free (16 samples, 0.15%)</title><rect x="5.4895%" y="197" width="0.1452%" height="15" fill="rgb(231,73,38)" fg:x="605" fg:w="16"/><text x="5.7395%" y="207.50"></text></g><g><title>_xzm_xzone_malloc_tiny (4 samples, 0.04%)</title><rect x="5.6347%" y="197" width="0.0363%" height="15" fill="rgb(225,20,46)" fg:x="621" fg:w="4"/><text x="5.8847%" y="207.50"></text></g><g><title>flatbuffers::builder::FlatBufferBuilder::new (2 samples, 0.02%)</title><rect x="5.6801%" y="197" width="0.0181%" height="15" fill="rgb(210,31,41)" fg:x="626" fg:w="2"/><text x="5.9301%" y="207.50"></text></g><g><title>flatbuffers::builder::FlatBufferBuilder&lt;A&gt;::create_byte_string (76 samples, 0.69%)</title><rect x="5.6982%" y="197" width="0.6896%" height="15" fill="rgb(221,200,47)" fg:x="628" fg:w="76"/><text x="5.9482%" y="207.50"></text></g><g><title>flatbuffers::builder::FlatBufferBuilder&lt;A&gt;::create_vector (9 samples, 0.08%)</title><rect x="6.3878%" y="197" width="0.0817%" height="15" fill="rgb(226,26,5)" fg:x="704" fg:w="9"/><text x="6.6378%" y="207.50"></text></g><g><title>flatbuffers::builder::FlatBufferBuilder&lt;A&gt;::push (2 samples, 0.02%)</title><rect x="6.4695%" y="197" width="0.0181%" height="15" fill="rgb(249,33,26)" fg:x="713" fg:w="2"/><text x="6.7195%" y="207.50"></text></g><g><title>flatbuffers::builder::FlatBufferBuilder&lt;A&gt;::write_vtable (7 samples, 0.06%)</title><rect x="6.4876%" y="197" width="0.0635%" height="15" fill="rgb(235,183,28)" fg:x="715" fg:w="7"/><text x="6.7376%" y="207.50"></text></g><g><title>&lt;deduplicated_symbol&gt; (37 samples, 0.34%)</title><rect x="9.8993%" y="165" width="0.3357%" height="15" fill="rgb(221,5,38)" fg:x="1091" fg:w="37"/><text x="10.1493%" y="175.50"></text></g><g><title>DYLD-STUB$$bzero (7 samples, 0.06%)</title><rect x="10.4256%" y="149" width="0.0635%" height="15" fill="rgb(247,18,42)" fg:x="1149" fg:w="7"/><text x="10.6756%" y="159.50"></text></g><g><title>DYLD-STUB$$memcpy (7 samples, 0.06%)</title><rect x="10.4891%" y="149" width="0.0635%" height="15" fill="rgb(241,131,45)" fg:x="1156" fg:w="7"/><text x="10.7391%" y="159.50"></text></g><g><title>__bzero (5 samples, 0.05%)</title><rect x="10.5526%" y="149" width="0.0454%" height="15" fill="rgb(249,31,29)" fg:x="1163" fg:w="5"/><text x="10.8026%" y="159.50"></text></g><g><title>_platform_memmove (30 samples, 0.27%)</title><rect x="10.5979%" y="149" width="0.2722%" height="15" fill="rgb(225,111,53)" fg:x="1168" fg:w="30"/><text x="10.8479%" y="159.50"></text></g><g><title>_platform_memset (32 samples, 0.29%)</title><rect x="10.8702%" y="149" width="0.2904%" height="15" fill="rgb(238,160,17)" fg:x="1198" fg:w="32"/><text x="11.1202%" y="159.50"></text></g><g><title>_realloc (8 samples, 0.07%)</title><rect x="11.2603%" y="133" width="0.0726%" height="15" fill="rgb(214,148,48)" fg:x="1241" fg:w="8"/><text x="11.5103%" y="143.50"></text></g><g><title>DYLD-STUB$$realloc (4 samples, 0.04%)</title><rect x="11.3601%" y="117" width="0.0363%" height="15" fill="rgb(232,36,49)" fg:x="1252" fg:w="4"/><text x="11.6101%" y="127.50"></text></g><g><title>__rustc::__rdl_realloc (8 samples, 0.07%)</title><rect x="11.3964%" y="117" width="0.0726%" height="15" fill="rgb(209,103,24)" fg:x="1256" fg:w="8"/><text x="11.6464%" y="127.50"></text></g><g><title>_malloc_zone_realloc (2 samples, 0.02%)</title><rect x="11.4690%" y="117" width="0.0181%" height="15" fill="rgb(229,88,8)" fg:x="1264" fg:w="2"/><text x="11.7190%" y="127.50"></text></g><g><title>&lt;deduplicated_symbol&gt; (2 samples, 0.02%)</title><rect x="11.9227%" y="85" width="0.0181%" height="15" fill="rgb(213,181,19)" fg:x="1314" fg:w="2"/><text x="12.1727%" y="95.50"></text></g><g><title>_xzm_free (8 samples, 0.07%)</title><rect x="11.9499%" y="85" width="0.0726%" height="15" fill="rgb(254,191,54)" fg:x="1317" fg:w="8"/><text x="12.1999%" y="95.50"></text></g><g><title>xzm_malloc_zone_realloc (12 samples, 0.11%)</title><rect x="12.0406%" y="85" width="0.1089%" height="15" fill="rgb(241,83,37)" fg:x="1327" fg:w="12"/><text x="12.2906%" y="95.50"></text></g><g><title>&lt;deduplicated_symbol&gt; (29 samples, 0.26%)</title><rect x="12.4671%" y="69" width="0.2631%" height="15" fill="rgb(233,36,39)" fg:x="1374" fg:w="29"/><text x="12.7171%" y="79.50"></text></g><g><title>DYLD-STUB$$_platform_memmove (7 samples, 0.06%)</title><rect x="12.7393%" y="69" width="0.0635%" height="15" fill="rgb(226,3,54)" fg:x="1404" fg:w="7"/><text x="12.9893%" y="79.50"></text></g><g><title>_platform_memmove (28 samples, 0.25%)</title><rect x="12.8028%" y="69" width="0.2541%" height="15" fill="rgb(245,192,40)" fg:x="1411" fg:w="28"/><text x="13.0528%" y="79.50"></text></g><g><title>DYLD-STUB$$_platform_bzero (4 samples, 0.04%)</title><rect x="13.5741%" y="53" width="0.0363%" height="15" fill="rgb(238,167,29)" fg:x="1496" fg:w="4"/><text x="13.8241%" y="63.50"></text></g><g><title>_xzm_free (80 samples, 0.73%)</title><rect x="13.0569%" y="69" width="0.7259%" height="15" fill="rgb(232,182,51)" fg:x="1439" fg:w="80"/><text x="13.3069%" y="79.50"></text></g><g><title>_platform_memset (19 samples, 0.17%)</title><rect x="13.6104%" y="53" width="0.1724%" height="15" fill="rgb(231,60,39)" fg:x="1500" fg:w="19"/><text x="13.8604%" y="63.50"></text></g><g><title>_malloc_zone_realloc (256 samples, 2.32%)</title><rect x="11.7684%" y="101" width="2.3228%" height="15" fill="rgb(208,69,12)" fg:x="1297" fg:w="256"/><text x="12.0184%" y="111.50">_..</text></g><g><title>xzm_realloc (214 samples, 1.94%)</title><rect x="12.1495%" y="85" width="1.9417%" height="15" fill="rgb(235,93,37)" fg:x="1339" fg:w="214"/><text x="12.3995%" y="95.50">x..</text></g><g><title>_xzm_xzone_malloc (34 samples, 0.31%)</title><rect x="13.7828%" y="69" width="0.3085%" height="15" fill="rgb(213,116,39)" fg:x="1519" fg:w="34"/><text x="14.0328%" y="79.50"></text></g><g><title>alloc::raw_vec::RawVecInner&lt;A&gt;::reserve::do_reserve_and_handle (356 samples, 3.23%)</title><rect x="11.1605%" y="149" width="3.2302%" height="15" fill="rgb(222,207,29)" fg:x="1230" fg:w="356"/><text x="11.4105%" y="159.50">all..</text></g><g><title>alloc::raw_vec::finish_grow (337 samples, 3.06%)</title><rect x="11.3329%" y="133" width="3.0578%" height="15" fill="rgb(206,96,30)" fg:x="1249" fg:w="337"/><text x="11.5829%" y="143.50">all..</text></g><g><title>_realloc (320 samples, 2.90%)</title><rect x="11.4872%" y="117" width="2.9035%" height="15" fill="rgb(218,138,4)" fg:x="1266" fg:w="320"/><text x="11.7372%" y="127.50">_r..</text></g><g><title>xzm_malloc_zone_size (32 samples, 0.29%)</title><rect x="14.1004%" y="101" width="0.2904%" height="15" fill="rgb(250,191,14)" fg:x="1554" fg:w="32"/><text x="14.3504%" y="111.50"></text></g><g><title>&lt;flatbuffers::builder::DefaultAllocator as flatbuffers::builder::Allocator&gt;::grow_downwards (464 samples, 4.21%)</title><rect x="10.2350%" y="165" width="4.2101%" height="15" fill="rgb(239,60,40)" fg:x="1128" fg:w="464"/><text x="10.4850%" y="175.50">&lt;flat..</text></g><g><title>alloc::raw_vec::finish_grow (6 samples, 0.05%)</title><rect x="14.3907%" y="149" width="0.0544%" height="15" fill="rgb(206,27,48)" fg:x="1586" fg:w="6"/><text x="14.6407%" y="159.50"></text></g><g><title>DYLD-STUB$$bzero (12 samples, 0.11%)</title><rect x="14.4452%" y="165" width="0.1089%" height="15" fill="rgb(225,35,8)" fg:x="1592" fg:w="12"/><text x="14.6952%" y="175.50"></text></g><g><title>DYLD-STUB$$malloc (9 samples, 0.08%)</title><rect x="14.5540%" y="165" width="0.0817%" height="15" fill="rgb(250,213,24)" fg:x="1604" fg:w="9"/><text x="14.8040%" y="175.50"></text></g><g><title>__rustc::__rdl_alloc (8 samples, 0.07%)</title><rect x="14.6357%" y="165" width="0.0726%" height="15" fill="rgb(247,123,22)" fg:x="1613" fg:w="8"/><text x="14.8857%" y="175.50"></text></g><g><title>__rustc::__rust_no_alloc_shim_is_unstable_v2 (3 samples, 0.03%)</title><rect x="14.7083%" y="165" width="0.0272%" height="15" fill="rgb(231,138,38)" fg:x="1621" fg:w="3"/><text x="14.9583%" y="175.50"></text></g><g><title>_malloc_zone_malloc (81 samples, 0.73%)</title><rect x="14.7355%" y="165" width="0.7350%" height="15" fill="rgb(231,145,46)" fg:x="1624" fg:w="81"/><text x="14.9855%" y="175.50"></text></g><g><title>_platform_memmove (11 samples, 0.10%)</title><rect x="15.4795%" y="165" width="0.0998%" height="15" fill="rgb(251,118,11)" fg:x="1706" fg:w="11"/><text x="15.7295%" y="175.50"></text></g><g><title>_platform_memset (26 samples, 0.24%)</title><rect x="15.5793%" y="165" width="0.2359%" height="15" fill="rgb(217,147,25)" fg:x="1717" fg:w="26"/><text x="15.8293%" y="175.50"></text></g><g><title>_xzm_xzone_malloc (90 samples, 0.82%)</title><rect x="15.8153%" y="165" width="0.8166%" height="15" fill="rgb(247,81,37)" fg:x="1743" fg:w="90"/><text x="16.0653%" y="175.50"></text></g><g><title>__bzero (3 samples, 0.03%)</title><rect x="19.5627%" y="133" width="0.0272%" height="15" fill="rgb(209,12,38)" fg:x="2156" fg:w="3"/><text x="19.8127%" y="143.50"></text></g><g><title>_platform_memmove (26 samples, 0.24%)</title><rect x="19.5899%" y="133" width="0.2359%" height="15" fill="rgb(227,1,9)" fg:x="2159" fg:w="26"/><text x="19.8399%" y="143.50"></text></g><g><title>_platform_memset (6 samples, 0.05%)</title><rect x="19.8258%" y="133" width="0.0544%" height="15" fill="rgb(248,47,43)" fg:x="2185" fg:w="6"/><text x="20.0758%" y="143.50"></text></g><g><title>_realloc (4 samples, 0.04%)</title><rect x="20.0708%" y="117" width="0.0363%" height="15" fill="rgb(221,10,30)" fg:x="2212" fg:w="4"/><text x="20.3208%" y="127.50"></text></g><g><title>DYLD-STUB$$realloc (2 samples, 0.02%)</title><rect x="20.1524%" y="101" width="0.0181%" height="15" fill="rgb(210,229,1)" fg:x="2221" fg:w="2"/><text x="20.4024%" y="111.50"></text></g><g><title>_malloc_zone_realloc (3 samples, 0.03%)</title><rect x="20.1706%" y="101" width="0.0272%" height="15" fill="rgb(222,148,37)" fg:x="2223" fg:w="3"/><text x="20.4206%" y="111.50"></text></g><g><title>_platform_memmove (3 samples, 0.03%)</title><rect x="20.8692%" y="69" width="0.0272%" height="15" fill="rgb(234,67,33)" fg:x="2300" fg:w="3"/><text x="21.1192%" y="79.50"></text></g><g><title>_xzm_free (3 samples, 0.03%)</title><rect x="20.8965%" y="69" width="0.0272%" height="15" fill="rgb(247,98,35)" fg:x="2303" fg:w="3"/><text x="21.1465%" y="79.50"></text></g><g><title>_xzm_xzone_malloc_tiny (2 samples, 0.02%)</title><rect x="20.9237%" y="69" width="0.0181%" height="15" fill="rgb(247,138,52)" fg:x="2306" fg:w="2"/><text x="21.1737%" y="79.50"></text></g><g><title>xzm_malloc_zone_realloc (11 samples, 0.10%)</title><rect x="20.9509%" y="69" width="0.0998%" height="15" fill="rgb(213,79,30)" fg:x="2309" fg:w="11"/><text x="21.2009%" y="79.50"></text></g><g><title>&lt;deduplicated_symbol&gt; (12 samples, 0.11%)</title><rect x="21.7222%" y="53" width="0.1089%" height="15" fill="rgb(246,177,23)" fg:x="2394" fg:w="12"/><text x="21.9722%" y="63.50"></text></g><g><title>DYLD-STUB$$_platform_memmove (9 samples, 0.08%)</title><rect x="21.8310%" y="53" width="0.0817%" height="15" fill="rgb(230,62,27)" fg:x="2406" fg:w="9"/><text x="22.0810%" y="63.50"></text></g><g><title>_platform_memmove (116 samples, 1.05%)</title><rect x="21.9127%" y="53" width="1.0525%" height="15" fill="rgb(216,154,8)" fg:x="2415" fg:w="116"/><text x="22.1627%" y="63.50"></text></g><g><title>DYLD-STUB$$_platform_bzero (3 samples, 0.03%)</title><rect x="23.4189%" y="37" width="0.0272%" height="15" fill="rgb(244,35,45)" fg:x="2581" fg:w="3"/><text x="23.6689%" y="47.50"></text></g><g><title>DYLD-STUB$$mach_absolute_time (4 samples, 0.04%)</title><rect x="23.4461%" y="37" width="0.0363%" height="15" fill="rgb(251,115,12)" fg:x="2584" fg:w="4"/><text x="23.6961%" y="47.50"></text></g><g><title>__bzero (2 samples, 0.02%)</title><rect x="23.4824%" y="37" width="0.0181%" height="15" fill="rgb(240,54,50)" fg:x="2588" fg:w="2"/><text x="23.7324%" y="47.50"></text></g><g><title>_platform_memset (16 samples, 0.15%)</title><rect x="23.5006%" y="37" width="0.1452%" height="15" fill="rgb(233,84,52)" fg:x="2590" fg:w="16"/><text x="23.7506%" y="47.50"></text></g><g><title>_xzm_free (212 samples, 1.92%)</title><rect x="22.9652%" y="53" width="1.9236%" height="15" fill="rgb(207,117,47)" fg:x="2531" fg:w="212"/><text x="23.2152%" y="63.50">_..</text></g><g><title>mach_absolute_time (137 samples, 1.24%)</title><rect x="23.6458%" y="37" width="1.2431%" height="15" fill="rgb(249,43,39)" fg:x="2606" fg:w="137"/><text x="23.8958%" y="47.50"></text></g><g><title>_xzm_xzone_malloc (12 samples, 0.11%)</title><rect x="24.8888%" y="53" width="0.1089%" height="15" fill="rgb(209,38,44)" fg:x="2743" fg:w="12"/><text x="25.1388%" y="63.50"></text></g><g><title>_xzm_xzone_malloc_tiny (43 samples, 0.39%)</title><rect x="24.9977%" y="53" width="0.3902%" height="15" fill="rgb(236,212,23)" fg:x="2755" fg:w="43"/><text x="25.2477%" y="63.50"></text></g><g><title>_malloc_zone_realloc (540 samples, 4.90%)</title><rect x="20.5335%" y="85" width="4.8997%" height="15" fill="rgb(242,79,21)" fg:x="2263" fg:w="540"/><text x="20.7835%" y="95.50">_mallo..</text></g><g><title>xzm_realloc (483 samples, 4.38%)</title><rect x="21.0507%" y="69" width="4.3825%" height="15" fill="rgb(211,96,35)" fg:x="2320" fg:w="483"/><text x="21.3007%" y="79.50">xzm_r..</text></g><g><title>mach_absolute_time (5 samples, 0.05%)</title><rect x="25.3879%" y="53" width="0.0454%" height="15" fill="rgb(253,215,40)" fg:x="2798" fg:w="5"/><text x="25.6379%" y="63.50"></text></g><g><title>xzm_malloc_zone_size (38 samples, 0.34%)</title><rect x="25.4423%" y="85" width="0.3448%" height="15" fill="rgb(211,81,21)" fg:x="2804" fg:w="38"/><text x="25.6923%" y="95.50"></text></g><g><title>&lt;flatbuffers::builder::DefaultAllocator as flatbuffers::builder::Allocator&gt;::grow_downwards (712 samples, 6.46%)</title><rect x="19.3540%" y="149" width="6.4604%" height="15" fill="rgb(208,190,38)" fg:x="2133" fg:w="712"/><text x="19.6040%" y="159.50">&lt;flatbuf..</text></g><g><title>alloc::raw_vec::RawVecInner&lt;A&gt;::reserve::do_reserve_and_handle (654 samples, 5.93%)</title><rect x="19.8802%" y="133" width="5.9341%" height="15" fill="rgb(235,213,38)" fg:x="2191" fg:w="654"/><text x="20.1302%" y="143.50">alloc::r..</text></g><g><title>alloc::raw_vec::finish_grow (629 samples, 5.71%)</title><rect x="20.1071%" y="117" width="5.7073%" height="15" fill="rgb(237,122,38)" fg:x="2216" fg:w="629"/><text x="20.3571%" y="127.50">alloc::..</text></g><g><title>_realloc (619 samples, 5.62%)</title><rect x="20.1978%" y="101" width="5.6166%" height="15" fill="rgb(244,218,35)" fg:x="2226" fg:w="619"/><text x="20.4478%" y="111.50">_realloc</text></g><g><title>xzm_realloc (3 samples, 0.03%)</title><rect x="25.7871%" y="85" width="0.0272%" height="15" fill="rgb(240,68,47)" fg:x="2842" fg:w="3"/><text x="26.0371%" y="95.50"></text></g><g><title>DYLD-STUB$$memcpy (45 samples, 0.41%)</title><rect x="25.8234%" y="149" width="0.4083%" height="15" fill="rgb(210,16,53)" fg:x="2846" fg:w="45"/><text x="26.0734%" y="159.50"></text></g><g><title>__bzero (3 samples, 0.03%)</title><rect x="26.2317%" y="149" width="0.0272%" height="15" fill="rgb(235,124,12)" fg:x="2891" fg:w="3"/><text x="26.4817%" y="159.50"></text></g><g><title>_platform_memmove (143 samples, 1.30%)</title><rect x="26.2590%" y="149" width="1.2975%" height="15" fill="rgb(224,169,11)" fg:x="2894" fg:w="143"/><text x="26.5090%" y="159.50"></text></g><g><title>flatbuffers::builder::FlatBufferBuilder&lt;A&gt;::create_byte_string (1,229 samples, 11.15%)</title><rect x="16.6410%" y="165" width="11.1514%" height="15" fill="rgb(250,166,2)" fg:x="1834" fg:w="1229"/><text x="16.8910%" y="175.50">flatbuffers::bui..</text></g><g><title>_platform_memset (26 samples, 0.24%)</title><rect x="27.5565%" y="149" width="0.2359%" height="15" fill="rgb(242,216,29)" fg:x="3037" fg:w="26"/><text x="27.8065%" y="159.50"></text></g><g><title>DYLD-STUB$$bzero (6 samples, 0.05%)</title><rect x="28.6090%" y="133" width="0.0544%" height="15" fill="rgb(230,116,27)" fg:x="3153" fg:w="6"/><text x="28.8590%" y="143.50"></text></g><g><title>DYLD-STUB$$memcpy (6 samples, 0.05%)</title><rect x="28.6635%" y="133" width="0.0544%" height="15" fill="rgb(228,99,48)" fg:x="3159" fg:w="6"/><text x="28.9135%" y="143.50"></text></g><g><title>__bzero (2 samples, 0.02%)</title><rect x="28.7179%" y="133" width="0.0181%" height="15" fill="rgb(253,11,6)" fg:x="3165" fg:w="2"/><text x="28.9679%" y="143.50"></text></g><g><title>_platform_memmove (16 samples, 0.15%)</title><rect x="28.7360%" y="133" width="0.1452%" height="15" fill="rgb(247,143,39)" fg:x="3167" fg:w="16"/><text x="28.9860%" y="143.50"></text></g><g><title>_platform_memset (44 samples, 0.40%)</title><rect x="28.8812%" y="133" width="0.3992%" height="15" fill="rgb(236,97,10)" fg:x="3183" fg:w="44"/><text x="29.1312%" y="143.50"></text></g><g><title>_realloc (4 samples, 0.04%)</title><rect x="29.3440%" y="117" width="0.0363%" height="15" fill="rgb(233,208,19)" fg:x="3234" fg:w="4"/><text x="29.5940%" y="127.50"></text></g><g><title>_malloc_zone_realloc (3 samples, 0.03%)</title><rect x="29.4619%" y="101" width="0.0272%" height="15" fill="rgb(216,164,2)" fg:x="3247" fg:w="3"/><text x="29.7119%" y="111.50"></text></g><g><title>_xzm_free (4 samples, 0.04%)</title><rect x="30.2060%" y="69" width="0.0363%" height="15" fill="rgb(220,129,5)" fg:x="3329" fg:w="4"/><text x="30.4560%" y="79.50"></text></g><g><title>xzm_malloc_zone_realloc (16 samples, 0.15%)</title><rect x="30.2604%" y="69" width="0.1452%" height="15" fill="rgb(242,17,10)" fg:x="3335" fg:w="16"/><text x="30.5104%" y="79.50"></text></g><g><title>&lt;deduplicated_symbol&gt; (25 samples, 0.23%)</title><rect x="30.6687%" y="53" width="0.2268%" height="15" fill="rgb(242,107,0)" fg:x="3380" fg:w="25"/><text x="30.9187%" y="63.50"></text></g><g><title>DYLD-STUB$$_platform_memmove (5 samples, 0.05%)</title><rect x="30.8956%" y="53" width="0.0454%" height="15" fill="rgb(251,28,31)" fg:x="3405" fg:w="5"/><text x="31.1456%" y="63.50"></text></g><g><title>_platform_memmove (8 samples, 0.07%)</title><rect x="30.9409%" y="53" width="0.0726%" height="15" fill="rgb(233,223,10)" fg:x="3410" fg:w="8"/><text x="31.1909%" y="63.50"></text></g><g><title>DYLD-STUB$$_platform_bzero (7 samples, 0.06%)</title><rect x="31.6033%" y="37" width="0.0635%" height="15" fill="rgb(215,21,27)" fg:x="3483" fg:w="7"/><text x="31.8533%" y="47.50"></text></g><g><title>__bzero (2 samples, 0.02%)</title><rect x="31.6668%" y="37" width="0.0181%" height="15" fill="rgb(232,23,21)" fg:x="3490" fg:w="2"/><text x="31.9168%" y="47.50"></text></g><g><title>_xzm_free (79 samples, 0.72%)</title><rect x="31.0135%" y="53" width="0.7168%" height="15" fill="rgb(244,5,23)" fg:x="3418" fg:w="79"/><text x="31.2635%" y="63.50"></text></g><g><title>_platform_memset (5 samples, 0.05%)</title><rect x="31.6850%" y="37" width="0.0454%" height="15" fill="rgb(226,81,46)" fg:x="3492" fg:w="5"/><text x="31.9350%" y="47.50"></text></g><g><title>_malloc_zone_realloc (247 samples, 2.24%)</title><rect x="29.8884%" y="85" width="2.2412%" height="15" fill="rgb(247,70,30)" fg:x="3294" fg:w="247"/><text x="30.1384%" y="95.50">_..</text></g><g><title>xzm_realloc (190 samples, 1.72%)</title><rect x="30.4056%" y="69" width="1.7240%" height="15" fill="rgb(212,68,19)" fg:x="3351" fg:w="190"/><text x="30.6556%" y="79.50"></text></g><g><title>_xzm_xzone_malloc (44 samples, 0.40%)</title><rect x="31.7303%" y="53" width="0.3992%" height="15" fill="rgb(240,187,13)" fg:x="3497" fg:w="44"/><text x="31.9803%" y="63.50"></text></g><g><title>alloc::raw_vec::RawVecInner&lt;A&gt;::reserve::do_reserve_and_handle (364 samples, 3.30%)</title><rect x="29.2805%" y="133" width="3.3028%" height="15" fill="rgb(223,113,26)" fg:x="3227" fg:w="364"/><text x="29.5305%" y="143.50">all..</text></g><g><title>alloc::raw_vec::finish_grow (353 samples, 3.20%)</title><rect x="29.3803%" y="117" width="3.2030%" height="15" fill="rgb(206,192,2)" fg:x="3238" fg:w="353"/><text x="29.6303%" y="127.50">all..</text></g><g><title>_realloc (341 samples, 3.09%)</title><rect x="29.4892%" y="101" width="3.0941%" height="15" fill="rgb(241,108,4)" fg:x="3250" fg:w="341"/><text x="29.7392%" y="111.50">_re..</text></g><g><title>xzm_malloc_zone_size (50 samples, 0.45%)</title><rect x="32.1296%" y="85" width="0.4537%" height="15" fill="rgb(247,173,49)" fg:x="3541" fg:w="50"/><text x="32.3796%" y="95.50"></text></g><g><title>&lt;flatbuffers::builder::DefaultAllocator as flatbuffers::builder::Allocator&gt;::grow_downwards (480 samples, 4.36%)</title><rect x="28.3459%" y="149" width="4.3553%" height="15" fill="rgb(224,114,35)" fg:x="3124" fg:w="480"/><text x="28.5959%" y="159.50">&lt;flat..</text></g><g><title>alloc::raw_vec::finish_grow (13 samples, 0.12%)</title><rect x="32.5833%" y="133" width="0.1180%" height="15" fill="rgb(245,159,27)" fg:x="3591" fg:w="13"/><text x="32.8333%" y="143.50"></text></g><g><title>DYLD-STUB$$bzero (8 samples, 0.07%)</title><rect x="32.7012%" y="149" width="0.0726%" height="15" fill="rgb(245,172,44)" fg:x="3604" fg:w="8"/><text x="32.9512%" y="159.50"></text></g><g><title>__bzero (4 samples, 0.04%)</title><rect x="32.7738%" y="149" width="0.0363%" height="15" fill="rgb(236,23,11)" fg:x="3612" fg:w="4"/><text x="33.0238%" y="159.50"></text></g><g><title>_platform_memmove (2 samples, 0.02%)</title><rect x="32.8101%" y="149" width="0.0181%" height="15" fill="rgb(205,117,38)" fg:x="3616" fg:w="2"/><text x="33.0601%" y="159.50"></text></g><g><title>_platform_memset (9 samples, 0.08%)</title><rect x="32.8282%" y="149" width="0.0817%" height="15" fill="rgb(237,72,25)" fg:x="3618" fg:w="9"/><text x="33.0782%" y="159.50"></text></g><g><title>flatbuffers::builder::FlatBufferBuilder&lt;A&gt;::push (567 samples, 5.14%)</title><rect x="27.7924%" y="165" width="5.1447%" height="15" fill="rgb(244,70,9)" fg:x="3063" fg:w="567"/><text x="28.0424%" y="175.50">flatbu..</text></g><g><title>alloc::raw_vec::RawVecInner&lt;A&gt;::reserve::do_reserve_and_handle (3 samples, 0.03%)</title><rect x="32.9099%" y="149" width="0.0272%" height="15" fill="rgb(217,125,39)" fg:x="3627" fg:w="3"/><text x="33.1599%" y="159.50"></text></g><g><title>DYLD-STUB$$bzero (14 samples, 0.13%)</title><rect x="36.0494%" y="149" width="0.1270%" height="15" fill="rgb(235,36,10)" fg:x="3973" fg:w="14"/><text x="36.2994%" y="159.50"></text></g><g><title>DYLD-STUB$$memcmp (13 samples, 0.12%)</title><rect x="36.1764%" y="149" width="0.1180%" height="15" fill="rgb(251,123,47)" fg:x="3987" fg:w="13"/><text x="36.4264%" y="159.50"></text></g><g><title>DYLD-STUB$$memmove (10 samples, 0.09%)</title><rect x="36.2943%" y="149" width="0.0907%" height="15" fill="rgb(221,13,13)" fg:x="4000" fg:w="10"/><text x="36.5443%" y="159.50"></text></g><g><title>__bzero (4 samples, 0.04%)</title><rect x="36.3851%" y="149" width="0.0363%" height="15" fill="rgb(238,131,9)" fg:x="4010" fg:w="4"/><text x="36.6351%" y="159.50"></text></g><g><title>_platform_memcmp (75 samples, 0.68%)</title><rect x="36.4214%" y="149" width="0.6805%" height="15" fill="rgb(211,50,8)" fg:x="4014" fg:w="75"/><text x="36.6714%" y="159.50"></text></g><g><title>_platform_memmove (25 samples, 0.23%)</title><rect x="37.1019%" y="149" width="0.2268%" height="15" fill="rgb(245,182,24)" fg:x="4089" fg:w="25"/><text x="37.3519%" y="159.50"></text></g><g><title>_platform_memset (33 samples, 0.30%)</title><rect x="37.3287%" y="149" width="0.2994%" height="15" fill="rgb(242,14,37)" fg:x="4114" fg:w="33"/><text x="37.5787%" y="159.50"></text></g><g><title>flatbuffers::builder::FlatBufferBuilder&lt;A&gt;::write_vtable (580 samples, 5.26%)</title><rect x="32.9371%" y="165" width="5.2627%" height="15" fill="rgb(246,228,12)" fg:x="3630" fg:w="580"/><text x="33.1871%" y="175.50">flatbu..</text></g><g><title>flatbuffers::vtable::VTable::as_bytes (63 samples, 0.57%)</title><rect x="37.6282%" y="149" width="0.5716%" height="15" fill="rgb(213,55,15)" fg:x="4147" fg:w="63"/><text x="37.8782%" y="159.50"></text></g><g><title>&lt;deduplicated_symbol&gt; (3,364 samples, 30.52%)</title><rect x="7.7035%" y="181" width="30.5235%" height="15" fill="rgb(209,9,3)" fg:x="849" fg:w="3364"/><text x="7.9535%" y="191.50">&lt;deduplicated_symbol&gt;</text></g><g><title>malloc (3 samples, 0.03%)</title><rect x="38.1998%" y="165" width="0.0272%" height="15" fill="rgb(230,59,30)" fg:x="4210" fg:w="3"/><text x="38.4498%" y="175.50"></text></g><g><title>&lt;flatbuffers::builder::DefaultAllocator as flatbuffers::builder::Allocator&gt;::grow_downwards (17 samples, 0.15%)</title><rect x="38.2270%" y="181" width="0.1543%" height="15" fill="rgb(209,121,21)" fg:x="4213" fg:w="17"/><text x="38.4770%" y="191.50"></text></g><g><title>DYLD-STUB$$free (4 samples, 0.04%)</title><rect x="38.3813%" y="181" width="0.0363%" height="15" fill="rgb(220,109,13)" fg:x="4230" fg:w="4"/><text x="38.6313%" y="191.50"></text></g><g><title>DYLD-STUB$$malloc (7 samples, 0.06%)</title><rect x="38.4176%" y="181" width="0.0635%" height="15" fill="rgb(232,18,1)" fg:x="4234" fg:w="7"/><text x="38.6676%" y="191.50"></text></g><g><title>DYLD-STUB$$memcpy (3 samples, 0.03%)</title><rect x="38.4811%" y="181" width="0.0272%" height="15" fill="rgb(215,41,42)" fg:x="4241" fg:w="3"/><text x="38.7311%" y="191.50"></text></g><g><title>__bzero (2 samples, 0.02%)</title><rect x="38.5083%" y="181" width="0.0181%" height="15" fill="rgb(224,123,36)" fg:x="4244" fg:w="2"/><text x="38.7583%" y="191.50"></text></g><g><title>__rustc::__rdl_alloc (2 samples, 0.02%)</title><rect x="38.5264%" y="181" width="0.0181%" height="15" fill="rgb(240,125,3)" fg:x="4246" fg:w="2"/><text x="38.7764%" y="191.50"></text></g><g><title>__rustc::__rust_no_alloc_shim_is_unstable_v2 (3 samples, 0.03%)</title><rect x="38.5446%" y="181" width="0.0272%" height="15" fill="rgb(205,98,50)" fg:x="4248" fg:w="3"/><text x="38.7946%" y="191.50"></text></g><g><title>_free (40 samples, 0.36%)</title><rect x="38.5718%" y="181" width="0.3629%" height="15" fill="rgb(205,185,37)" fg:x="4251" fg:w="40"/><text x="38.8218%" y="191.50"></text></g><g><title>_malloc_zone_malloc (35 samples, 0.32%)</title><rect x="38.9348%" y="181" width="0.3176%" height="15" fill="rgb(238,207,15)" fg:x="4291" fg:w="35"/><text x="39.1848%" y="191.50"></text></g><g><title>_platform_memmove (221 samples, 2.01%)</title><rect x="39.2523%" y="181" width="2.0053%" height="15" fill="rgb(213,199,42)" fg:x="4326" fg:w="221"/><text x="39.5023%" y="191.50">_..</text></g><g><title>_platform_memset (8 samples, 0.07%)</title><rect x="41.2576%" y="181" width="0.0726%" height="15" fill="rgb(235,201,11)" fg:x="4547" fg:w="8"/><text x="41.5076%" y="191.50"></text></g><g><title>_xzm_free (131 samples, 1.19%)</title><rect x="41.3302%" y="181" width="1.1886%" height="15" fill="rgb(207,46,11)" fg:x="4555" fg:w="131"/><text x="41.5802%" y="191.50"></text></g><g><title>_xzm_xzone_malloc (10 samples, 0.09%)</title><rect x="42.5188%" y="181" width="0.0907%" height="15" fill="rgb(241,35,35)" fg:x="4686" fg:w="10"/><text x="42.7688%" y="191.50"></text></g><g><title>_xzm_xzone_malloc_tiny (71 samples, 0.64%)</title><rect x="42.6096%" y="181" width="0.6442%" height="15" fill="rgb(243,32,47)" fg:x="4696" fg:w="71"/><text x="42.8596%" y="191.50"></text></g><g><title>&lt;deduplicated_symbol&gt; (18 samples, 0.16%)</title><rect x="43.6258%" y="149" width="0.1633%" height="15" fill="rgb(247,202,23)" fg:x="4808" fg:w="18"/><text x="43.8758%" y="159.50"></text></g><g><title>DYLD-STUB$$malloc (8 samples, 0.07%)</title><rect x="43.7891%" y="149" width="0.0726%" height="15" fill="rgb(219,102,11)" fg:x="4826" fg:w="8"/><text x="44.0391%" y="159.50"></text></g><g><title>__rustc::__rdl_alloc (7 samples, 0.06%)</title><rect x="43.8617%" y="149" width="0.0635%" height="15" fill="rgb(243,110,44)" fg:x="4834" fg:w="7"/><text x="44.1117%" y="159.50"></text></g><g><title>__rustc::__rust_no_alloc_shim_is_unstable_v2 (6 samples, 0.05%)</title><rect x="43.9252%" y="149" width="0.0544%" height="15" fill="rgb(222,74,54)" fg:x="4841" fg:w="6"/><text x="44.1752%" y="159.50"></text></g><g><title>_malloc_zone_malloc (26 samples, 0.24%)</title><rect x="43.9797%" y="149" width="0.2359%" height="15" fill="rgb(216,99,12)" fg:x="4847" fg:w="26"/><text x="44.2297%" y="159.50"></text></g><g><title>_xzm_xzone_malloc (19 samples, 0.17%)</title><rect x="44.2156%" y="149" width="0.1724%" height="15" fill="rgb(226,22,26)" fg:x="4873" fg:w="19"/><text x="44.4656%" y="159.50"></text></g><g><title>alloc::raw_vec::RawVec&lt;T,A&gt;::grow_one (132 samples, 1.20%)</title><rect x="43.2538%" y="181" width="1.1977%" height="15" fill="rgb(217,163,10)" fg:x="4767" fg:w="132"/><text x="43.5038%" y="191.50"></text></g><g><title>alloc::raw_vec::finish_grow (112 samples, 1.02%)</title><rect x="43.4353%" y="165" width="1.0162%" height="15" fill="rgb(213,25,53)" fg:x="4787" fg:w="112"/><text x="43.6853%" y="175.50"></text></g><g><title>malloc (7 samples, 0.06%)</title><rect x="44.3880%" y="149" width="0.0635%" height="15" fill="rgb(252,105,26)" fg:x="4892" fg:w="7"/><text x="44.6380%" y="159.50"></text></g><g><title>DYLD-STUB$$bzero (21 samples, 0.19%)</title><rect x="51.5652%" y="149" width="0.1905%" height="15" fill="rgb(220,39,43)" fg:x="5683" fg:w="21"/><text x="51.8152%" y="159.50"></text></g><g><title>DYLD-STUB$$memcpy (16 samples, 0.15%)</title><rect x="51.7557%" y="149" width="0.1452%" height="15" fill="rgb(229,68,48)" fg:x="5704" fg:w="16"/><text x="52.0057%" y="159.50"></text></g><g><title>__bzero (12 samples, 0.11%)</title><rect x="51.9009%" y="149" width="0.1089%" height="15" fill="rgb(252,8,32)" fg:x="5720" fg:w="12"/><text x="52.1509%" y="159.50"></text></g><g><title>_platform_memmove (195 samples, 1.77%)</title><rect x="52.0098%" y="149" width="1.7693%" height="15" fill="rgb(223,20,43)" fg:x="5732" fg:w="195"/><text x="52.2598%" y="159.50"></text></g><g><title>_platform_memset (37 samples, 0.34%)</title><rect x="53.7791%" y="149" width="0.3357%" height="15" fill="rgb(229,81,49)" fg:x="5927" fg:w="37"/><text x="54.0291%" y="159.50"></text></g><g><title>_malloc_zone_malloc (2 samples, 0.02%)</title><rect x="54.6230%" y="133" width="0.0181%" height="15" fill="rgb(236,28,36)" fg:x="6020" fg:w="2"/><text x="54.8730%" y="143.50"></text></g><g><title>_realloc (8 samples, 0.07%)</title><rect x="54.6411%" y="133" width="0.0726%" height="15" fill="rgb(249,185,26)" fg:x="6022" fg:w="8"/><text x="54.8911%" y="143.50"></text></g><g><title>_xzm_xzone_malloc (2 samples, 0.02%)</title><rect x="54.7137%" y="133" width="0.0181%" height="15" fill="rgb(249,174,33)" fg:x="6030" fg:w="2"/><text x="54.9637%" y="143.50"></text></g><g><title>&lt;deduplicated_symbol&gt; (17 samples, 0.15%)</title><rect x="54.9224%" y="117" width="0.1543%" height="15" fill="rgb(233,201,37)" fg:x="6053" fg:w="17"/><text x="55.1724%" y="127.50"></text></g><g><title>DYLD-STUB$$malloc (7 samples, 0.06%)</title><rect x="55.0767%" y="117" width="0.0635%" height="15" fill="rgb(221,78,26)" fg:x="6070" fg:w="7"/><text x="55.3267%" y="127.50"></text></g><g><title>DYLD-STUB$$realloc (9 samples, 0.08%)</title><rect x="55.1402%" y="117" width="0.0817%" height="15" fill="rgb(250,127,30)" fg:x="6077" fg:w="9"/><text x="55.3902%" y="127.50"></text></g><g><title>__rustc::__rdl_alloc (2 samples, 0.02%)</title><rect x="55.2218%" y="117" width="0.0181%" height="15" fill="rgb(230,49,44)" fg:x="6086" fg:w="2"/><text x="55.4718%" y="127.50"></text></g><g><title>__rustc::__rdl_realloc (7 samples, 0.06%)</title><rect x="55.2400%" y="117" width="0.0635%" height="15" fill="rgb(229,67,23)" fg:x="6088" fg:w="7"/><text x="55.4900%" y="127.50"></text></g><g><title>__rustc::__rust_no_alloc_shim_is_unstable_v2 (2 samples, 0.02%)</title><rect x="55.3035%" y="117" width="0.0181%" height="15" fill="rgb(249,83,47)" fg:x="6095" fg:w="2"/><text x="55.5535%" y="127.50"></text></g><g><title>_malloc_zone_malloc (30 samples, 0.27%)</title><rect x="55.3217%" y="117" width="0.2722%" height="15" fill="rgb(215,43,3)" fg:x="6097" fg:w="30"/><text x="55.5717%" y="127.50"></text></g><g><title>_malloc_zone_realloc (4 samples, 0.04%)</title><rect x="55.5939%" y="117" width="0.0363%" height="15" fill="rgb(238,154,13)" fg:x="6127" fg:w="4"/><text x="55.8439%" y="127.50"></text></g><g><title>_platform_memmove (3 samples, 0.03%)</title><rect x="56.9640%" y="85" width="0.0272%" height="15" fill="rgb(219,56,2)" fg:x="6278" fg:w="3"/><text x="57.2140%" y="95.50"></text></g><g><title>_xzm_free (37 samples, 0.34%)</title><rect x="56.9912%" y="85" width="0.3357%" height="15" fill="rgb(233,0,4)" fg:x="6281" fg:w="37"/><text x="57.2412%" y="95.50"></text></g><g><title>_xzm_xzone_malloc (2 samples, 0.02%)</title><rect x="57.3269%" y="85" width="0.0181%" height="15" fill="rgb(235,30,7)" fg:x="6318" fg:w="2"/><text x="57.5769%" y="95.50"></text></g><g><title>xzm_malloc_zone_realloc (30 samples, 0.27%)</title><rect x="57.3541%" y="85" width="0.2722%" height="15" fill="rgb(250,79,13)" fg:x="6321" fg:w="30"/><text x="57.6041%" y="95.50"></text></g><g><title>&lt;deduplicated_symbol&gt; (37 samples, 0.34%)</title><rect x="58.2978%" y="69" width="0.3357%" height="15" fill="rgb(211,146,34)" fg:x="6425" fg:w="37"/><text x="58.5478%" y="79.50"></text></g><g><title>DYLD-STUB$$_platform_memmove (10 samples, 0.09%)</title><rect x="58.6335%" y="69" width="0.0907%" height="15" fill="rgb(228,22,38)" fg:x="6462" fg:w="10"/><text x="58.8835%" y="79.50"></text></g><g><title>_platform_memmove (47 samples, 0.43%)</title><rect x="58.7333%" y="69" width="0.4265%" height="15" fill="rgb(235,168,5)" fg:x="6473" fg:w="47"/><text x="58.9833%" y="79.50"></text></g><g><title>DYLD-STUB$$_platform_bzero (6 samples, 0.05%)</title><rect x="60.5843%" y="53" width="0.0544%" height="15" fill="rgb(221,155,16)" fg:x="6677" fg:w="6"/><text x="60.8343%" y="63.50"></text></g><g><title>__bzero (11 samples, 0.10%)</title><rect x="60.6388%" y="53" width="0.0998%" height="15" fill="rgb(215,215,53)" fg:x="6683" fg:w="11"/><text x="60.8888%" y="63.50"></text></g><g><title>_xzm_free (194 samples, 1.76%)</title><rect x="59.1689%" y="69" width="1.7603%" height="15" fill="rgb(223,4,10)" fg:x="6521" fg:w="194"/><text x="59.4189%" y="79.50"></text></g><g><title>_platform_memset (21 samples, 0.19%)</title><rect x="60.7386%" y="53" width="0.1905%" height="15" fill="rgb(234,103,6)" fg:x="6694" fg:w="21"/><text x="60.9886%" y="63.50"></text></g><g><title>_xzm_xzone_malloc (42 samples, 0.38%)</title><rect x="60.9291%" y="69" width="0.3811%" height="15" fill="rgb(227,97,0)" fg:x="6715" fg:w="42"/><text x="61.1791%" y="79.50"></text></g><g><title>_xzm_xzone_malloc_tiny (76 samples, 0.69%)</title><rect x="61.3102%" y="69" width="0.6896%" height="15" fill="rgb(234,150,53)" fg:x="6757" fg:w="76"/><text x="61.5602%" y="79.50"></text></g><g><title>_malloc_zone_realloc (640 samples, 5.81%)</title><rect x="56.2018%" y="101" width="5.8071%" height="15" fill="rgb(228,201,54)" fg:x="6194" fg:w="640"/><text x="56.4518%" y="111.50">_malloc..</text></g><g><title>xzm_realloc (483 samples, 4.38%)</title><rect x="57.6263%" y="85" width="4.3825%" height="15" fill="rgb(222,22,37)" fg:x="6351" fg:w="483"/><text x="57.8763%" y="95.50">xzm_r..</text></g><g><title>xzm_malloc_zone_realloc (2 samples, 0.02%)</title><rect x="62.0089%" y="101" width="0.0181%" height="15" fill="rgb(237,53,32)" fg:x="6834" fg:w="2"/><text x="62.2589%" y="111.50"></text></g><g><title>xzm_malloc_zone_size (82 samples, 0.74%)</title><rect x="62.0270%" y="101" width="0.7440%" height="15" fill="rgb(233,25,53)" fg:x="6836" fg:w="82"/><text x="62.2770%" y="111.50"></text></g><g><title>_realloc (796 samples, 7.22%)</title><rect x="55.6302%" y="117" width="7.2226%" height="15" fill="rgb(210,40,34)" fg:x="6131" fg:w="796"/><text x="55.8802%" y="127.50">_realloc</text></g><g><title>xzm_realloc (9 samples, 0.08%)</title><rect x="62.7711%" y="101" width="0.0817%" height="15" fill="rgb(241,220,44)" fg:x="6918" fg:w="9"/><text x="63.0211%" y="111.50"></text></g><g><title>alloc::raw_vec::RawVecInner&lt;A&gt;::reserve::do_reserve_and_handle (990 samples, 8.98%)</title><rect x="54.1149%" y="149" width="8.9829%" height="15" fill="rgb(235,28,35)" fg:x="5964" fg:w="990"/><text x="54.3649%" y="159.50">alloc::raw_ve..</text></g><g><title>alloc::raw_vec::finish_grow (922 samples, 8.37%)</title><rect x="54.7319%" y="133" width="8.3658%" height="15" fill="rgb(210,56,17)" fg:x="6032" fg:w="922"/><text x="54.9819%" y="143.50">alloc::raw_v..</text></g><g><title>_xzm_xzone_malloc (27 samples, 0.24%)</title><rect x="62.8527%" y="117" width="0.2450%" height="15" fill="rgb(224,130,29)" fg:x="6927" fg:w="27"/><text x="63.1027%" y="127.50"></text></g><g><title>&lt;flatbuffers::builder::DefaultAllocator as flatbuffers::builder::Allocator&gt;::grow_downwards (1,408 samples, 12.78%)</title><rect x="50.4038%" y="165" width="12.7756%" height="15" fill="rgb(235,212,8)" fg:x="5555" fg:w="1408"/><text x="50.6538%" y="175.50">&lt;flatbuffers::build..</text></g><g><title>alloc::raw_vec::finish_grow (9 samples, 0.08%)</title><rect x="63.0977%" y="149" width="0.0817%" height="15" fill="rgb(223,33,50)" fg:x="6954" fg:w="9"/><text x="63.3477%" y="159.50"></text></g><g><title>DYLD-STUB$$bzero (44 samples, 0.40%)</title><rect x="63.1794%" y="165" width="0.3992%" height="15" fill="rgb(219,149,13)" fg:x="6963" fg:w="44"/><text x="63.4294%" y="175.50"></text></g><g><title>DYLD-STUB$$memcpy (73 samples, 0.66%)</title><rect x="63.5786%" y="165" width="0.6624%" height="15" fill="rgb(250,156,29)" fg:x="7007" fg:w="73"/><text x="63.8286%" y="175.50"></text></g><g><title>__bzero (45 samples, 0.41%)</title><rect x="64.2410%" y="165" width="0.4083%" height="15" fill="rgb(216,193,19)" fg:x="7080" fg:w="45"/><text x="64.4910%" y="175.50"></text></g><g><title>_platform_memmove (267 samples, 2.42%)</title><rect x="64.6493%" y="165" width="2.4226%" height="15" fill="rgb(216,135,14)" fg:x="7125" fg:w="267"/><text x="64.8993%" y="175.50">_p..</text></g><g><title>_platform_memset (61 samples, 0.55%)</title><rect x="67.0720%" y="165" width="0.5535%" height="15" fill="rgb(241,47,5)" fg:x="7392" fg:w="61"/><text x="67.3220%" y="175.50"></text></g><g><title>flatbuffers::builder::FlatBufferBuilder&lt;A&gt;::create_byte_string (2,556 samples, 23.19%)</title><rect x="44.4606%" y="181" width="23.1921%" height="15" fill="rgb(233,42,35)" fg:x="4900" fg:w="2556"/><text x="44.7106%" y="191.50">flatbuffers::builder::FlatBufferBuild..</text></g><g><title>alloc::raw_vec::RawVecInner&lt;A&gt;::reserve::do_reserve_and_handle (3 samples, 0.03%)</title><rect x="67.6254%" y="165" width="0.0272%" height="15" fill="rgb(231,13,6)" fg:x="7453" fg:w="3"/><text x="67.8754%" y="175.50"></text></g><g><title>flatbuffers::builder::FlatBufferBuilder&lt;A&gt;::create_vector (95 samples, 0.86%)</title><rect x="67.6527%" y="181" width="0.8620%" height="15" fill="rgb(207,181,40)" fg:x="7456" fg:w="95"/><text x="67.9027%" y="191.50"></text></g><g><title>DYLD-STUB$$bzero (6 samples, 0.05%)</title><rect x="69.5853%" y="149" width="0.0544%" height="15" fill="rgb(254,173,49)" fg:x="7669" fg:w="6"/><text x="69.8353%" y="159.50"></text></g><g><title>DYLD-STUB$$memcpy (4 samples, 0.04%)</title><rect x="69.6398%" y="149" width="0.0363%" height="15" fill="rgb(221,1,38)" fg:x="7675" fg:w="4"/><text x="69.8898%" y="159.50"></text></g><g><title>__bzero (2 samples, 0.02%)</title><rect x="69.6761%" y="149" width="0.0181%" height="15" fill="rgb(206,124,46)" fg:x="7679" fg:w="2"/><text x="69.9261%" y="159.50"></text></g><g><title>_platform_memmove (8 samples, 0.07%)</title><rect x="69.6942%" y="149" width="0.0726%" height="15" fill="rgb(249,21,11)" fg:x="7681" fg:w="8"/><text x="69.9442%" y="159.50"></text></g><g><title>_platform_memset (24 samples, 0.22%)</title><rect x="69.7668%" y="149" width="0.2178%" height="15" fill="rgb(222,201,40)" fg:x="7689" fg:w="24"/><text x="70.0168%" y="159.50"></text></g><g><title>_realloc (6 samples, 0.05%)</title><rect x="70.1298%" y="133" width="0.0544%" height="15" fill="rgb(235,61,29)" fg:x="7729" fg:w="6"/><text x="70.3798%" y="143.50"></text></g><g><title>DYLD-STUB$$realloc (4 samples, 0.04%)</title><rect x="70.2386%" y="117" width="0.0363%" height="15" fill="rgb(219,207,3)" fg:x="7741" fg:w="4"/><text x="70.4886%" y="127.50"></text></g><g><title>__rustc::__rdl_realloc (4 samples, 0.04%)</title><rect x="70.2749%" y="117" width="0.0363%" height="15" fill="rgb(222,56,46)" fg:x="7745" fg:w="4"/><text x="70.5249%" y="127.50"></text></g><g><title>_malloc_zone_realloc (8 samples, 0.07%)</title><rect x="70.3112%" y="117" width="0.0726%" height="15" fill="rgb(239,76,54)" fg:x="7749" fg:w="8"/><text x="70.5612%" y="127.50"></text></g><g><title>xzm_malloc_zone_realloc (16 samples, 0.15%)</title><rect x="71.0553%" y="85" width="0.1452%" height="15" fill="rgb(231,124,27)" fg:x="7831" fg:w="16"/><text x="71.3053%" y="95.50"></text></g><g><title>_malloc_zone_realloc (89 samples, 0.81%)</title><rect x="70.7377%" y="101" width="0.8075%" height="15" fill="rgb(249,195,6)" fg:x="7796" fg:w="89"/><text x="70.9877%" y="111.50"></text></g><g><title>xzm_realloc (38 samples, 0.34%)</title><rect x="71.2004%" y="85" width="0.3448%" height="15" fill="rgb(237,174,47)" fg:x="7847" fg:w="38"/><text x="71.4504%" y="95.50"></text></g><g><title>xzm_malloc_zone_size (39 samples, 0.35%)</title><rect x="71.5452%" y="101" width="0.3539%" height="15" fill="rgb(206,201,31)" fg:x="7885" fg:w="39"/><text x="71.7952%" y="111.50"></text></g><g><title>_realloc (169 samples, 1.53%)</title><rect x="70.3838%" y="117" width="1.5334%" height="15" fill="rgb(231,57,52)" fg:x="7757" fg:w="169"/><text x="70.6338%" y="127.50"></text></g><g><title>xzm_realloc (2 samples, 0.02%)</title><rect x="71.8991%" y="101" width="0.0181%" height="15" fill="rgb(248,177,22)" fg:x="7924" fg:w="2"/><text x="72.1491%" y="111.50"></text></g><g><title>alloc::raw_vec::RawVecInner&lt;A&gt;::reserve::do_reserve_and_handle (216 samples, 1.96%)</title><rect x="69.9846%" y="149" width="1.9599%" height="15" fill="rgb(215,211,37)" fg:x="7713" fg:w="216"/><text x="70.2346%" y="159.50">a..</text></g><g><title>alloc::raw_vec::finish_grow (194 samples, 1.76%)</title><rect x="70.1842%" y="133" width="1.7603%" height="15" fill="rgb(241,128,51)" fg:x="7735" fg:w="194"/><text x="70.4342%" y="143.50"></text></g><g><title>realloc (3 samples, 0.03%)</title><rect x="71.9172%" y="117" width="0.0272%" height="15" fill="rgb(227,165,31)" fg:x="7926" fg:w="3"/><text x="72.1672%" y="127.50"></text></g><g><title>&lt;flatbuffers::builder::DefaultAllocator as flatbuffers::builder::Allocator&gt;::grow_downwards (295 samples, 2.68%)</title><rect x="69.3131%" y="165" width="2.6767%" height="15" fill="rgb(228,167,24)" fg:x="7639" fg:w="295"/><text x="69.5631%" y="175.50">&lt;f..</text></g><g><title>alloc::raw_vec::finish_grow (5 samples, 0.05%)</title><rect x="71.9445%" y="149" width="0.0454%" height="15" fill="rgb(228,143,12)" fg:x="7929" fg:w="5"/><text x="72.1945%" y="159.50"></text></g><g><title>DYLD-STUB$$bzero (6 samples, 0.05%)</title><rect x="71.9898%" y="165" width="0.0544%" height="15" fill="rgb(249,149,8)" fg:x="7934" fg:w="6"/><text x="72.2398%" y="175.50"></text></g><g><title>__bzero (5 samples, 0.05%)</title><rect x="72.0443%" y="165" width="0.0454%" height="15" fill="rgb(243,35,44)" fg:x="7940" fg:w="5"/><text x="72.2943%" y="175.50"></text></g><g><title>_platform_memset (13 samples, 0.12%)</title><rect x="72.0896%" y="165" width="0.1180%" height="15" fill="rgb(246,89,9)" fg:x="7945" fg:w="13"/><text x="72.3396%" y="175.50"></text></g><g><title>flatbuffers::builder::FlatBufferBuilder&lt;A&gt;::push (409 samples, 3.71%)</title><rect x="68.5147%" y="181" width="3.7111%" height="15" fill="rgb(233,213,13)" fg:x="7551" fg:w="409"/><text x="68.7647%" y="191.50">flat..</text></g><g><title>alloc::raw_vec::RawVecInner&lt;A&gt;::reserve::do_reserve_and_handle (2 samples, 0.02%)</title><rect x="72.2076%" y="165" width="0.0181%" height="15" fill="rgb(233,141,41)" fg:x="7958" fg:w="2"/><text x="72.4576%" y="175.50"></text></g><g><title>flatbuffers::builder::FlatBufferBuilder&lt;A&gt;::push_slot (48 samples, 0.44%)</title><rect x="72.2258%" y="181" width="0.4355%" height="15" fill="rgb(239,167,4)" fg:x="7960" fg:w="48"/><text x="72.4758%" y="191.50"></text></g><g><title>DYLD-STUB$$bzero (4 samples, 0.04%)</title><rect x="73.9044%" y="149" width="0.0363%" height="15" fill="rgb(209,217,16)" fg:x="8145" fg:w="4"/><text x="74.1544%" y="159.50"></text></g><g><title>DYLD-STUB$$memcpy (14 samples, 0.13%)</title><rect x="73.9407%" y="149" width="0.1270%" height="15" fill="rgb(219,88,35)" fg:x="8149" fg:w="14"/><text x="74.1907%" y="159.50"></text></g><g><title>__bzero (2 samples, 0.02%)</title><rect x="74.0677%" y="149" width="0.0181%" height="15" fill="rgb(220,193,23)" fg:x="8163" fg:w="2"/><text x="74.3177%" y="159.50"></text></g><g><title>_platform_memmove (29 samples, 0.26%)</title><rect x="74.0858%" y="149" width="0.2631%" height="15" fill="rgb(230,90,52)" fg:x="8165" fg:w="29"/><text x="74.3358%" y="159.50"></text></g><g><title>_platform_memset (36 samples, 0.33%)</title><rect x="74.3490%" y="149" width="0.3266%" height="15" fill="rgb(252,106,19)" fg:x="8194" fg:w="36"/><text x="74.5990%" y="159.50"></text></g><g><title>_realloc (4 samples, 0.04%)</title><rect x="74.7936%" y="133" width="0.0363%" height="15" fill="rgb(206,74,20)" fg:x="8243" fg:w="4"/><text x="75.0436%" y="143.50"></text></g><g><title>DYLD-STUB$$realloc (5 samples, 0.05%)</title><rect x="74.9297%" y="117" width="0.0454%" height="15" fill="rgb(230,138,44)" fg:x="8258" fg:w="5"/><text x="75.1797%" y="127.50"></text></g><g><title>__rustc::__rdl_realloc (3 samples, 0.03%)</title><rect x="74.9750%" y="117" width="0.0272%" height="15" fill="rgb(235,182,43)" fg:x="8263" fg:w="3"/><text x="75.2250%" y="127.50"></text></g><g><title>_malloc_zone_realloc (3 samples, 0.03%)</title><rect x="75.0023%" y="117" width="0.0272%" height="15" fill="rgb(242,16,51)" fg:x="8266" fg:w="3"/><text x="75.2523%" y="127.50"></text></g><g><title>_xzm_free (4 samples, 0.04%)</title><rect x="75.5104%" y="85" width="0.0363%" height="15" fill="rgb(248,9,4)" fg:x="8322" fg:w="4"/><text x="75.7604%" y="95.50"></text></g><g><title>xzm_malloc_zone_realloc (11 samples, 0.10%)</title><rect x="75.5558%" y="85" width="0.0998%" height="15" fill="rgb(210,31,22)" fg:x="8327" fg:w="11"/><text x="75.8058%" y="95.50"></text></g><g><title>&lt;deduplicated_symbol&gt; (32 samples, 0.29%)</title><rect x="75.8824%" y="69" width="0.2904%" height="15" fill="rgb(239,54,39)" fg:x="8363" fg:w="32"/><text x="76.1324%" y="79.50"></text></g><g><title>DYLD-STUB$$_platform_memmove (3 samples, 0.03%)</title><rect x="76.1728%" y="69" width="0.0272%" height="15" fill="rgb(230,99,41)" fg:x="8395" fg:w="3"/><text x="76.4228%" y="79.50"></text></g><g><title>_platform_memmove (4 samples, 0.04%)</title><rect x="76.2000%" y="69" width="0.0363%" height="15" fill="rgb(253,106,12)" fg:x="8398" fg:w="4"/><text x="76.4500%" y="79.50"></text></g><g><title>_xzm_free (62 samples, 0.56%)</title><rect x="76.2363%" y="69" width="0.5626%" height="15" fill="rgb(213,46,41)" fg:x="8402" fg:w="62"/><text x="76.4863%" y="79.50"></text></g><g><title>_malloc_zone_realloc (197 samples, 1.79%)</title><rect x="75.2563%" y="101" width="1.7875%" height="15" fill="rgb(215,133,35)" fg:x="8294" fg:w="197"/><text x="75.5063%" y="111.50">_..</text></g><g><title>xzm_realloc (153 samples, 1.39%)</title><rect x="75.6556%" y="85" width="1.3883%" height="15" fill="rgb(213,28,5)" fg:x="8338" fg:w="153"/><text x="75.9056%" y="95.50"></text></g><g><title>_xzm_xzone_malloc (27 samples, 0.24%)</title><rect x="76.7988%" y="69" width="0.2450%" height="15" fill="rgb(215,77,49)" fg:x="8464" fg:w="27"/><text x="77.0488%" y="79.50"></text></g><g><title>alloc::raw_vec::RawVecInner&lt;A&gt;::reserve::do_reserve_and_handle (310 samples, 2.81%)</title><rect x="74.6756%" y="149" width="2.8128%" height="15" fill="rgb(248,100,22)" fg:x="8230" fg:w="310"/><text x="74.9256%" y="159.50">al..</text></g><g><title>alloc::raw_vec::finish_grow (293 samples, 2.66%)</title><rect x="74.8299%" y="133" width="2.6586%" height="15" fill="rgb(208,67,9)" fg:x="8247" fg:w="293"/><text x="75.0799%" y="143.50">al..</text></g><g><title>_realloc (271 samples, 2.46%)</title><rect x="75.0295%" y="117" width="2.4589%" height="15" fill="rgb(219,133,21)" fg:x="8269" fg:w="271"/><text x="75.2795%" y="127.50">_r..</text></g><g><title>xzm_malloc_zone_size (48 samples, 0.44%)</title><rect x="77.0529%" y="101" width="0.4355%" height="15" fill="rgb(246,46,29)" fg:x="8492" fg:w="48"/><text x="77.3029%" y="111.50"></text></g><g><title>&lt;flatbuffers::builder::DefaultAllocator as flatbuffers::builder::Allocator&gt;::grow_downwards (425 samples, 3.86%)</title><rect x="73.6412%" y="165" width="3.8563%" height="15" fill="rgb(246,185,52)" fg:x="8116" fg:w="425"/><text x="73.8912%" y="175.50">&lt;fla..</text></g><g><title>DYLD-STUB$$bzero (7 samples, 0.06%)</title><rect x="77.4975%" y="165" width="0.0635%" height="15" fill="rgb(252,136,11)" fg:x="8541" fg:w="7"/><text x="77.7475%" y="175.50"></text></g><g><title>_platform_memset (27 samples, 0.24%)</title><rect x="77.5701%" y="165" width="0.2450%" height="15" fill="rgb(219,138,53)" fg:x="8549" fg:w="27"/><text x="77.8201%" y="175.50"></text></g><g><title>&lt;deduplicated_symbol&gt; (10 samples, 0.09%)</title><rect x="78.0328%" y="133" width="0.0907%" height="15" fill="rgb(211,51,23)" fg:x="8600" fg:w="10"/><text x="78.2828%" y="143.50"></text></g><g><title>DYLD-STUB$$malloc (7 samples, 0.06%)</title><rect x="78.1236%" y="133" width="0.0635%" height="15" fill="rgb(247,221,28)" fg:x="8610" fg:w="7"/><text x="78.3736%" y="143.50"></text></g><g><title>__rustc::__rdl_alloc (6 samples, 0.05%)</title><rect x="78.1871%" y="133" width="0.0544%" height="15" fill="rgb(251,222,45)" fg:x="8617" fg:w="6"/><text x="78.4371%" y="143.50"></text></g><g><title>__rustc::__rust_no_alloc_shim_is_unstable_v2 (5 samples, 0.05%)</title><rect x="78.2415%" y="133" width="0.0454%" height="15" fill="rgb(217,162,53)" fg:x="8623" fg:w="5"/><text x="78.4915%" y="143.50"></text></g><g><title>_malloc_zone_malloc (29 samples, 0.26%)</title><rect x="78.2869%" y="133" width="0.2631%" height="15" fill="rgb(229,93,14)" fg:x="8628" fg:w="29"/><text x="78.5369%" y="143.50"></text></g><g><title>_xzm_xzone_malloc (27 samples, 0.24%)</title><rect x="78.5500%" y="133" width="0.2450%" height="15" fill="rgb(209,67,49)" fg:x="8657" fg:w="27"/><text x="78.8000%" y="143.50"></text></g><g><title>alloc::raw_vec::RawVec&lt;T,A&gt;::grow_one (110 samples, 1.00%)</title><rect x="77.8151%" y="165" width="0.9981%" height="15" fill="rgb(213,87,29)" fg:x="8576" fg:w="110"/><text x="78.0651%" y="175.50"></text></g><g><title>alloc::raw_vec::finish_grow (100 samples, 0.91%)</title><rect x="77.9058%" y="149" width="0.9074%" height="15" fill="rgb(205,151,52)" fg:x="8586" fg:w="100"/><text x="78.1558%" y="159.50"></text></g><g><title>flatbuffers::builder::FlatBufferBuilder&lt;A&gt;::write_vtable (681 samples, 6.18%)</title><rect x="72.6613%" y="181" width="6.1791%" height="15" fill="rgb(253,215,39)" fg:x="8008" fg:w="681"/><text x="72.9113%" y="191.50">flatbuff..</text></g><g><title>alloc::raw_vec::RawVecInner&lt;A&gt;::reserve::do_reserve_and_handle (3 samples, 0.03%)</title><rect x="78.8132%" y="165" width="0.0272%" height="15" fill="rgb(221,220,41)" fg:x="8686" fg:w="3"/><text x="79.0632%" y="175.50"></text></g><g><title>_platform_memcmp (2 samples, 0.02%)</title><rect x="79.1670%" y="165" width="0.0181%" height="15" fill="rgb(218,133,21)" fg:x="8725" fg:w="2"/><text x="79.4170%" y="175.50"></text></g><g><title>DYLD-STUB$$memcmp (10 samples, 0.09%)</title><rect x="80.7277%" y="149" width="0.0907%" height="15" fill="rgb(221,193,43)" fg:x="8897" fg:w="10"/><text x="80.9777%" y="159.50"></text></g><g><title>__bzero (4 samples, 0.04%)</title><rect x="80.8184%" y="149" width="0.0363%" height="15" fill="rgb(240,128,52)" fg:x="8907" fg:w="4"/><text x="81.0684%" y="159.50"></text></g><g><title>_platform_memcmp (36 samples, 0.33%)</title><rect x="80.8547%" y="149" width="0.3266%" height="15" fill="rgb(253,114,12)" fg:x="8911" fg:w="36"/><text x="81.1047%" y="159.50"></text></g><g><title>_platform_memset (21 samples, 0.19%)</title><rect x="81.1814%" y="149" width="0.1905%" height="15" fill="rgb(215,223,47)" fg:x="8947" fg:w="21"/><text x="81.4314%" y="159.50"></text></g><g><title>serialization_runtime_analysis::user_generated::analysis::LargeDeep::create (300 samples, 2.72%)</title><rect x="78.8404%" y="181" width="2.7221%" height="15" fill="rgb(248,225,23)" fg:x="8689" fg:w="300"/><text x="79.0904%" y="191.50">se..</text></g><g><title>flatbuffers::builder::FlatBufferBuilder&lt;A&gt;::write_vtable (261 samples, 2.37%)</title><rect x="79.1943%" y="165" width="2.3682%" height="15" fill="rgb(250,108,0)" fg:x="8728" fg:w="261"/><text x="79.4443%" y="175.50">fl..</text></g><g><title>flatbuffers::vtable::VTable::as_bytes (21 samples, 0.19%)</title><rect x="81.3719%" y="149" width="0.1905%" height="15" fill="rgb(228,208,7)" fg:x="8968" fg:w="21"/><text x="81.6219%" y="159.50"></text></g><g><title>_realloc (3 samples, 0.03%)</title><rect x="83.7220%" y="149" width="0.0272%" height="15" fill="rgb(244,45,10)" fg:x="9227" fg:w="3"/><text x="83.9720%" y="159.50"></text></g><g><title>__rustc::__rdl_realloc (3 samples, 0.03%)</title><rect x="83.8218%" y="133" width="0.0272%" height="15" fill="rgb(207,125,25)" fg:x="9238" fg:w="3"/><text x="84.0718%" y="143.50"></text></g><g><title>_malloc_zone_realloc (4 samples, 0.04%)</title><rect x="83.8490%" y="133" width="0.0363%" height="15" fill="rgb(210,195,18)" fg:x="9241" fg:w="4"/><text x="84.0990%" y="143.50"></text></g><g><title>_xzm_free (7 samples, 0.06%)</title><rect x="84.5205%" y="101" width="0.0635%" height="15" fill="rgb(249,80,12)" fg:x="9315" fg:w="7"/><text x="84.7705%" y="111.50"></text></g><g><title>xzm_malloc_zone_realloc (11 samples, 0.10%)</title><rect x="84.6021%" y="101" width="0.0998%" height="15" fill="rgb(221,65,9)" fg:x="9324" fg:w="11"/><text x="84.8521%" y="111.50"></text></g><g><title>&lt;deduplicated_symbol&gt; (31 samples, 0.28%)</title><rect x="85.0558%" y="85" width="0.2813%" height="15" fill="rgb(235,49,36)" fg:x="9374" fg:w="31"/><text x="85.3058%" y="95.50"></text></g><g><title>DYLD-STUB$$_platform_memmove (3 samples, 0.03%)</title><rect x="85.3371%" y="85" width="0.0272%" height="15" fill="rgb(225,32,20)" fg:x="9405" fg:w="3"/><text x="85.5871%" y="95.50"></text></g><g><title>_platform_memmove (10 samples, 0.09%)</title><rect x="85.3643%" y="85" width="0.0907%" height="15" fill="rgb(215,141,46)" fg:x="9408" fg:w="10"/><text x="85.6143%" y="95.50"></text></g><g><title>DYLD-STUB$$_platform_bzero (4 samples, 0.04%)</title><rect x="85.9722%" y="69" width="0.0363%" height="15" fill="rgb(250,160,47)" fg:x="9475" fg:w="4"/><text x="86.2222%" y="79.50"></text></g><g><title>__bzero (4 samples, 0.04%)</title><rect x="86.0085%" y="69" width="0.0363%" height="15" fill="rgb(216,222,40)" fg:x="9479" fg:w="4"/><text x="86.2585%" y="79.50"></text></g><g><title>_xzm_free (67 samples, 0.61%)</title><rect x="85.4550%" y="85" width="0.6079%" height="15" fill="rgb(234,217,39)" fg:x="9418" fg:w="67"/><text x="85.7050%" y="95.50"></text></g><g><title>_platform_memset (2 samples, 0.02%)</title><rect x="86.0448%" y="69" width="0.0181%" height="15" fill="rgb(207,178,40)" fg:x="9483" fg:w="2"/><text x="86.2948%" y="79.50"></text></g><g><title>_malloc_zone_realloc (250 samples, 2.27%)</title><rect x="84.1303%" y="117" width="2.2684%" height="15" fill="rgb(221,136,13)" fg:x="9272" fg:w="250"/><text x="84.3803%" y="127.50">_..</text></g><g><title>xzm_realloc (187 samples, 1.70%)</title><rect x="84.7019%" y="101" width="1.6968%" height="15" fill="rgb(249,199,10)" fg:x="9335" fg:w="187"/><text x="84.9519%" y="111.50"></text></g><g><title>_xzm_xzone_malloc (37 samples, 0.34%)</title><rect x="86.0630%" y="85" width="0.3357%" height="15" fill="rgb(249,222,13)" fg:x="9485" fg:w="37"/><text x="86.3130%" y="95.50"></text></g><g><title>xzm_malloc_zone_size (27 samples, 0.24%)</title><rect x="86.3987%" y="117" width="0.2450%" height="15" fill="rgb(244,185,38)" fg:x="9522" fg:w="27"/><text x="86.6487%" y="127.50"></text></g><g><title>alloc::raw_vec::RawVec&lt;T,A&gt;::grow_one (350 samples, 3.18%)</title><rect x="83.5587%" y="165" width="3.1758%" height="15" fill="rgb(236,202,9)" fg:x="9209" fg:w="350"/><text x="83.8087%" y="175.50">all..</text></g><g><title>alloc::raw_vec::finish_grow (329 samples, 2.99%)</title><rect x="83.7492%" y="149" width="2.9852%" height="15" fill="rgb(250,229,37)" fg:x="9230" fg:w="329"/><text x="83.9992%" y="159.50">all..</text></g><g><title>_realloc (314 samples, 2.85%)</title><rect x="83.8853%" y="133" width="2.8491%" height="15" fill="rgb(206,174,23)" fg:x="9245" fg:w="314"/><text x="84.1353%" y="143.50">_r..</text></g><g><title>xzm_realloc (10 samples, 0.09%)</title><rect x="86.6437%" y="117" width="0.0907%" height="15" fill="rgb(211,33,43)" fg:x="9549" fg:w="10"/><text x="86.8937%" y="127.50"></text></g><g><title>alloc::raw_vec::finish_grow (7 samples, 0.06%)</title><rect x="86.7344%" y="165" width="0.0635%" height="15" fill="rgb(245,58,50)" fg:x="9559" fg:w="7"/><text x="86.9844%" y="175.50"></text></g><g><title>flatbuffers::builder::FlatBufferBuilder&lt;A&gt;::push (192 samples, 1.74%)</title><rect x="86.7979%" y="165" width="1.7421%" height="15" fill="rgb(244,68,36)" fg:x="9566" fg:w="192"/><text x="87.0479%" y="175.50"></text></g><g><title>_realloc (7 samples, 0.06%)</title><rect x="90.3820%" y="133" width="0.0635%" height="15" fill="rgb(232,229,15)" fg:x="9961" fg:w="7"/><text x="90.6320%" y="143.50"></text></g><g><title>DYLD-STUB$$realloc (3 samples, 0.03%)</title><rect x="90.7540%" y="117" width="0.0272%" height="15" fill="rgb(254,30,23)" fg:x="10002" fg:w="3"/><text x="91.0040%" y="127.50"></text></g><g><title>__rustc::__rdl_realloc (11 samples, 0.10%)</title><rect x="90.7812%" y="117" width="0.0998%" height="15" fill="rgb(235,160,14)" fg:x="10005" fg:w="11"/><text x="91.0312%" y="127.50"></text></g><g><title>_malloc_zone_realloc (13 samples, 0.12%)</title><rect x="90.8810%" y="117" width="0.1180%" height="15" fill="rgb(212,155,44)" fg:x="10016" fg:w="13"/><text x="91.1310%" y="127.50"></text></g><g><title>_xzm_free (6 samples, 0.05%)</title><rect x="92.6776%" y="85" width="0.0544%" height="15" fill="rgb(226,2,50)" fg:x="10214" fg:w="6"/><text x="92.9276%" y="95.50"></text></g><g><title>_xzm_xzone_malloc (3 samples, 0.03%)</title><rect x="92.7321%" y="85" width="0.0272%" height="15" fill="rgb(234,177,6)" fg:x="10220" fg:w="3"/><text x="92.9821%" y="95.50"></text></g><g><title>xzm_malloc_zone_realloc (33 samples, 0.30%)</title><rect x="92.7684%" y="85" width="0.2994%" height="15" fill="rgb(217,24,9)" fg:x="10224" fg:w="33"/><text x="93.0184%" y="95.50"></text></g><g><title>&lt;deduplicated_symbol&gt; (41 samples, 0.37%)</title><rect x="93.6576%" y="69" width="0.3720%" height="15" fill="rgb(220,13,46)" fg:x="10322" fg:w="41"/><text x="93.9076%" y="79.50"></text></g><g><title>DYLD-STUB$$_platform_memmove (8 samples, 0.07%)</title><rect x="94.0296%" y="69" width="0.0726%" height="15" fill="rgb(239,221,27)" fg:x="10363" fg:w="8"/><text x="94.2796%" y="79.50"></text></g><g><title>_platform_memmove (19 samples, 0.17%)</title><rect x="94.1112%" y="69" width="0.1724%" height="15" fill="rgb(222,198,25)" fg:x="10372" fg:w="19"/><text x="94.3612%" y="79.50"></text></g><g><title>DYLD-STUB$$_platform_bzero (8 samples, 0.07%)</title><rect x="95.3997%" y="53" width="0.0726%" height="15" fill="rgb(211,99,13)" fg:x="10514" fg:w="8"/><text x="95.6497%" y="63.50"></text></g><g><title>__bzero (7 samples, 0.06%)</title><rect x="95.4723%" y="53" width="0.0635%" height="15" fill="rgb(232,111,31)" fg:x="10522" fg:w="7"/><text x="95.7223%" y="63.50"></text></g><g><title>_xzm_free (172 samples, 1.56%)</title><rect x="94.2836%" y="69" width="1.5607%" height="15" fill="rgb(245,82,37)" fg:x="10391" fg:w="172"/><text x="94.5336%" y="79.50"></text></g><g><title>_platform_memset (34 samples, 0.31%)</title><rect x="95.5358%" y="53" width="0.3085%" height="15" fill="rgb(227,149,46)" fg:x="10529" fg:w="34"/><text x="95.7858%" y="63.50"></text></g><g><title>_malloc_zone_realloc (518 samples, 4.70%)</title><rect x="91.6251%" y="101" width="4.7001%" height="15" fill="rgb(218,36,50)" fg:x="10098" fg:w="518"/><text x="91.8751%" y="111.50">_mall..</text></g><g><title>xzm_realloc (359 samples, 3.26%)</title><rect x="93.0678%" y="85" width="3.2574%" height="15" fill="rgb(226,80,48)" fg:x="10257" fg:w="359"/><text x="93.3178%" y="95.50">xzm..</text></g><g><title>_xzm_xzone_malloc (53 samples, 0.48%)</title><rect x="95.8443%" y="69" width="0.4809%" height="15" fill="rgb(238,224,15)" fg:x="10563" fg:w="53"/><text x="96.0943%" y="79.50"></text></g><g><title>alloc::raw_vec::RawVec&lt;T,A&gt;::grow_one (756 samples, 6.86%)</title><rect x="90.1007%" y="149" width="6.8596%" height="15" fill="rgb(241,136,10)" fg:x="9930" fg:w="756"/><text x="90.3507%" y="159.50">alloc::ra..</text></g><g><title>alloc::raw_vec::finish_grow (718 samples, 6.51%)</title><rect x="90.4455%" y="133" width="6.5148%" height="15" fill="rgb(208,32,45)" fg:x="9968" fg:w="718"/><text x="90.6955%" y="143.50">alloc::ra..</text></g><g><title>_realloc (657 samples, 5.96%)</title><rect x="90.9990%" y="117" width="5.9613%" height="15" fill="rgb(207,135,9)" fg:x="10029" fg:w="657"/><text x="91.2490%" y="127.50">_realloc</text></g><g><title>xzm_malloc_zone_size (70 samples, 0.64%)</title><rect x="96.3252%" y="101" width="0.6352%" height="15" fill="rgb(206,86,44)" fg:x="10616" fg:w="70"/><text x="96.5752%" y="111.50"></text></g><g><title>flatbuffers::builder::FlatBufferBuilder&lt;A&gt;::push_slot (943 samples, 8.56%)</title><rect x="88.5401%" y="165" width="8.5564%" height="15" fill="rgb(245,177,15)" fg:x="9758" fg:w="943"/><text x="88.7901%" y="175.50">flatbuffers:..</text></g><g><title>alloc::raw_vec::finish_grow (15 samples, 0.14%)</title><rect x="96.9603%" y="149" width="0.1361%" height="15" fill="rgb(206,64,50)" fg:x="10686" fg:w="15"/><text x="97.2103%" y="159.50"></text></g><g><title>DYLD-STUB$$memcmp (5 samples, 0.05%)</title><rect x="99.3013%" y="149" width="0.0454%" height="15" fill="rgb(234,36,40)" fg:x="10944" fg:w="5"/><text x="99.5513%" y="159.50"></text></g><g><title>DYLD-STUB$$memmove (5 samples, 0.05%)</title><rect x="99.3467%" y="149" width="0.0454%" height="15" fill="rgb(213,64,8)" fg:x="10949" fg:w="5"/><text x="99.5967%" y="159.50"></text></g><g><title>_platform_memcmp (14 samples, 0.13%)</title><rect x="99.3921%" y="149" width="0.1270%" height="15" fill="rgb(210,75,36)" fg:x="10954" fg:w="14"/><text x="99.6421%" y="159.50"></text></g><g><title>_platform_memmove (34 samples, 0.31%)</title><rect x="99.5191%" y="149" width="0.3085%" height="15" fill="rgb(229,88,21)" fg:x="10968" fg:w="34"/><text x="99.7691%" y="159.50"></text></g><g><title>serialization_runtime_analysis::flatbuffers::serialize_large_deep (10,292 samples, 93.39%)</title><rect x="6.5511%" y="197" width="93.3854%" height="15" fill="rgb(252,204,47)" fg:x="722" fg:w="10292"/><text x="6.8011%" y="207.50">serialization_runtime_analysis::flatbuffers::serialize_large_deep</text></g><g><title>serialization_runtime_analysis::user_generated::analysis::LargeFlat::create (2,025 samples, 18.37%)</title><rect x="81.5625%" y="181" width="18.3740%" height="15" fill="rgb(208,77,27)" fg:x="8989" fg:w="2025"/><text x="81.8125%" y="191.50">serialization_runtime_analysi..</text></g><g><title>flatbuffers::builder::FlatBufferBuilder&lt;A&gt;::write_vtable (313 samples, 2.84%)</title><rect x="97.0965%" y="165" width="2.8400%" height="15" fill="rgb(221,76,26)" fg:x="10701" fg:w="313"/><text x="97.3465%" y="175.50">fl..</text></g><g><title>flatbuffers::vtable::VTable::as_bytes (12 samples, 0.11%)</title><rect x="99.8276%" y="149" width="0.1089%" height="15" fill="rgb(225,139,18)" fg:x="11002" fg:w="12"/><text x="100.0776%" y="159.50"></text></g><g><title>serialization_runtime_analysis::user_generated::analysis::LargeDeep::create (3 samples, 0.03%)</title><rect x="99.9365%" y="197" width="0.0272%" height="15" fill="rgb(230,137,11)" fg:x="11014" fg:w="3"/><text x="100.1865%" y="207.50"></text></g><g><title>all (11,021 samples, 100%)</title><rect x="0.0000%" y="309" width="100.0000%" height="15" fill="rgb(212,28,1)" fg:x="0" fg:w="11021"/><text x="0.2500%" y="319.50"></text></g><g><title>start (11,020 samples, 99.99%)</title><rect x="0.0091%" y="293" width="99.9909%" height="15" fill="rgb(248,164,17)" fg:x="1" fg:w="11020"/><text x="0.2591%" y="303.50">start</text></g><g><title>main (11,019 samples, 99.98%)</title><rect x="0.0181%" y="277" width="99.9819%" height="15" fill="rgb(222,171,42)" fg:x="2" fg:w="11019"/><text x="0.2681%" y="287.50">main</text></g><g><title>std::rt::lang_start_internal (11,019 samples, 99.98%)</title><rect x="0.0181%" y="261" width="99.9819%" height="15" fill="rgb(243,84,45)" fg:x="2" fg:w="11019"/><text x="0.2681%" y="271.50">std::rt::lang_start_internal</text></g><g><title>std::rt::lang_start::_{{closure}} (11,019 samples, 99.98%)</title><rect x="0.0181%" y="245" width="99.9819%" height="15" fill="rgb(252,49,23)" fg:x="2" fg:w="11019"/><text x="0.2681%" y="255.50">std::rt::lang_start::_{{closure}}</text></g><g><title>core::ops::function::FnOnce::call_once (11,019 samples, 99.98%)</title><rect x="0.0181%" y="229" width="99.9819%" height="15" fill="rgb(215,19,7)" fg:x="2" fg:w="11019"/><text x="0.2681%" y="239.50">core::ops::function::FnOnce::call_once</text></g><g><title>profile_loop::main (10,492 samples, 95.20%)</title><rect x="4.7999%" y="213" width="95.2001%" height="15" fill="rgb(238,81,41)" fg:x="529" fg:w="10492"/><text x="5.0499%" y="223.50">profile_loop::main</text></g><g><title>serialization_runtime_analysis::user_generated::analysis::LargeFlat::create (4 samples, 0.04%)</title><rect x="99.9637%" y="197" width="0.0363%" height="15" fill="rgb(210,199,37)" fg:x="11017" fg:w="4"/><text x="100.2137%" y="207.50"></text></g></svg></svg>

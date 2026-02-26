@@ -1,0 +1,47 @@
+{
+  "mean": {
+    "confidence_interval": {
+      "confidence_level": 0.95,
+      "lower_bound": 2009.8816923839365,
+      "upper_bound": 2032.80652096622
+    },
+    "point_estimate": 2019.0986519545881,
+    "standard_error": 6.0024619884191095
+  },
+  "median": {
+    "confidence_interval": {
+      "confidence_level": 0.95,
+      "lower_bound": 2003.6803403692018,
+      "upper_bound": 2021.361985409067
+    },
+    "point_estimate": 2012.1836767460532,
+    "standard_error": 4.950840694481309
+  },
+  "median_abs_dev": {
+    "confidence_interval": {
+      "confidence_level": 0.95,
+      "lower_bound": 23.126439259390636,
+      "upper_bound": 33.73818289243545
+    },
+    "point_estimate": 28.178982010552208,
+    "standard_error": 2.7035224213807902
+  },
+  "slope": {
+    "confidence_interval": {
+      "confidence_level": 0.95,
+      "lower_bound": 1999.0131302900747,
+      "upper_bound": 2038.2249183678007
+    },
+    "point_estimate": 2012.782430660149,
+    "standard_error": 10.759096360621326
+  },
+  "std_dev": {
+    "confidence_interval": {
+      "confidence_level": 0.95,
+      "lower_bound": 22.580147150095172,
+      "upper_bound": 97.45572516898422
+    },
+    "point_estimate": 60.188560323697914,
+    "standard_error": 24.901585299598405
+  }
+}
